@@ -237,13 +237,19 @@ jobs:
   # The rate of the built exe beside that of ntttcp, Microsoft's own test
   # program, on the loopback address of one runner, in the job summary. Runners
   # differ in speed and share their computer, so the figures are for reading,
-  # not for a limit, and the job is non-blocking.
+  # not for a limit, and the job is non-blocking. Which of the two is faster has
+  # differed from one runner to the next, so four runners measure at once, and
+  # each names its processor.
   ntttcp-compare:
     needs: build-test-windows
     runs-on: windows-latest
     timeout-minutes: 10
     continue-on-error: true
-    name: windows-ntttcp
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4]
+    name: windows-ntttcp-${{ matrix.sample }}
     steps:
     - name: keep LF line endings
       shell: pwsh
@@ -273,7 +279,7 @@ jobs:
         if ($hash -ne $env:NTTTCP_SHA256) { throw "ntttcp.exe is not the file that was expected ($env:NTTTCP_SHA256)" }
     - name: compare with ntttcp
       shell: pwsh
-      run: ./contrib/windows/compare-ntttcp.ps1 -Iperf3 dist/windows-x86_64/iperf3.exe -Ntttcp ./ntttcp.exe
+      run: ./contrib/windows/compare-ntttcp.ps1 -Iperf3 dist/windows-x86_64/iperf3.exe -Ntttcp ./ntttcp.exe -Rounds 5
 
   # The Windows port also edits shared files, and build.yml only runs for master.
   build-test-linux:

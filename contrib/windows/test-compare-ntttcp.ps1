@@ -38,7 +38,7 @@ try {
         @{ 'iperf3' = 9e9, 30e9, 10e9; 'ntttcp' = 20e9, 21e9, 19e9; 'ntttcp -a 2' = 40e9, 40e9, 40e9 }[$name][[Math]::Floor(($global:turn - 1) / 3)]
     }
     Assert-True 'table: exit code 0' ($r.ExitCode -eq 0) "exit $($r.ExitCode): $($r.Output)"
-    Assert-True 'table: the median of iperf3, not the mean' ($r.Summary -match '\| iperf3 \|[^\n]*\| 9\.00, 30\.00, 10\.00 \| 10\.00 \| 50 % \|') $r.Summary
+    Assert-True 'table: the median of iperf3, not the mean' ($r.Summary -match '\| iperf3 \|[^\n]*\| 9\.00, 30\.00, 10\.00 \| 10\.00 \| 50 % \| 0\.0 \|') $r.Summary
     Assert-True 'table: ntttcp is 100 % of itself' ($r.Summary -match '\| ntttcp \|[^\n]*\| 20\.00 \| 100 % \|') $r.Summary
     Assert-True 'table: ntttcp -a 2' ($r.Summary -match '\| ntttcp -a 2 \|[^\n]*\| 40\.00 \| 200 % \|') $r.Summary
     Assert-True 'table: the star of -m stays' ($r.Summary -match '-m 1,\*,127\.0\.0\.1 -l 128K -a 2') $r.Summary
@@ -56,7 +56,7 @@ try {
         5e9
     }
     Assert-True 'failure: exit code 1' ($r.ExitCode -eq 1) "exit $($r.ExitCode)"
-    Assert-True 'failure: the row says so' ($r.Summary -match '\| ntttcp \|[^\n]*\|  \| failed \|  \|') $r.Summary
+    Assert-True 'failure: the row says so' ($r.Summary -match '\| ntttcp \|[^\n]*\|  \| failed \|  \|  \|') $r.Summary
     Assert-True 'failure: no share without ntttcp' ($r.Summary -match '\| iperf3 \|[^\n]*\| 5\.00 \|  \|') $r.Summary
     Assert-True 'failure: the reason, with its bar escaped' ($r.Summary -match 'round 1: ntttcp: ntttcp-sender ended with code 5: a \\\| b') $r.Summary
 
@@ -80,6 +80,8 @@ try {
         New-Item -ItemType Directory -Force $work | Out-Null
         try { $rate = Measure-Iperf3 } finally { Remove-Item -Recurse -Force -ErrorAction Ignore $work }
         Assert-True 'iperf3: a real run on loopback' ($rate -gt 1e8) "$rate bits per second"
+        Assert-True 'iperf3: its processor time is counted' ($script:cpuSeconds -gt 0.2) "$script:cpuSeconds s"
+        Assert-True 'the processor has a name' ((Get-Processor) -match 'logical processors') (Get-Processor)
     } else {
         Write-Host "skip  iperf3: a real run on loopback ($exe is not built)"
     }

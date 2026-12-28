@@ -117,8 +117,9 @@ Linux, removes it.
 `compare-ntttcp.ps1` measures the exe and
 [ntttcp](https://github.com/microsoft/ntttcp), Microsoft's own test program, in
 turns on the loopback address of one computer: one TCP stream, blocks of 128 KB,
-three rounds of 10 seconds. It prints a table with the median of each and
-iperf3's share of ntttcp's rate. ntttcp is measured twice, with blocking calls
+three rounds of 10 seconds. It prints the processor's name and a table with
+the median of each, iperf3's share of ntttcp's rate, and how many processors
+both ends of a test kept busy. ntttcp is measured twice, with blocking calls
 and with `-a 2`, which keeps two overlapped receives and sends waiting.
 
 ```powershell
@@ -126,8 +127,11 @@ contrib\windows\compare-ntttcp.ps1 -Ntttcp C:\path\to\ntttcp.exe
 ```
 
 This compares how the two programs use Windows, not a network: nothing leaves
-the computer. `test-compare-ntttcp.ps1` tests the script without ntttcp. The
-job `windows-ntttcp` on GitHub runs both and shows the table in its summary.
+the computer. `test-compare-ntttcp.ps1` tests the script without ntttcp. On
+GitHub the jobs `windows-ntttcp-1` to `windows-ntttcp-4` run both, each on a
+runner of its own with five rounds, and show the table in their summaries.
+Which program is faster has differed from one runner to the next, so read all
+four.
 
 ## Plain autotools and source archives
 
