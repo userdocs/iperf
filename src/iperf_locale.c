@@ -111,7 +111,12 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
 #if defined(CAN_BIND_TO_DEVICE)
                            "  -B, --bind <host>[%%<dev>] bind to the interface associated with the address <host>\n"
                            "                            (optional <dev> equivalent to `--bind-dev <dev>`)\n"
+#if defined(_WIN32)
+                           "  --bind-dev <dev>          send through the network interface <dev>, a name or number\n"
+                           "                            (client only)\n"
+#else
                            "  --bind-dev <dev>          bind to the network interface with SO_BINDTODEVICE\n"
+#endif
 #else /* CAN_BIND_TO_DEVICE */
                            "  -B, --bind      <host>    bind to the interface associated with the address <host>\n"
 #endif /* CAN_BIND_TO_DEVICE */
@@ -177,12 +182,22 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
 #if defined(HAVE_SO_MAX_PACING_RATE)
                            "  --fq-rate #[KMG]          enable fair-queuing based socket pacing in\n"
 			   "                            bits/sec (Linux only)\n"
+#elif defined(_WIN32)
+                           "  --fq-rate #[KMG]          remote-end only option: with -R, the server paces with\n"
+                           "                            fair queuing, if it can\n"
 #endif
                            "  -t, --time      #         time in seconds to transmit for (default %d secs)\n"
+#if defined(_WIN32)
+                           "  -n, --bytes     #[KMG]    transmit until the client has sent or received (per direction)\n"
+                           "                            at least this number of bytes (instead of -t or -k)\n"
+                           "  -k, --blockcount #[KMG]   transmit until the client has sent or received (per direction)\n"
+                           "                            at least this number of blocks (instead of -t or -n)\n"
+#else
                            "  -n, --bytes     #[KMG]    transmit until the end of the interval when the client sent or received\n"
                            "                            (per direction) at least this number of bytes (instead of -t or -k)\n"
                            "  -k, --blockcount #[KMG]   transmit until the end of the interval when the client sent or received\n"
                            "                            (per direction) at least this number of blocks (instead of -t or -n)\n"
+#endif
                            "  -l, --length    #[KMG]    length of buffer to read or write\n"
 			   "                            (default %d KB for TCP, dynamic or %d for UDP)\n"
                            "  --cport         <port>    bind to a specific client port (TCP and UDP, default: ephemeral port)\n"
@@ -194,7 +209,12 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
                            "                            (indirectly sets TCP window size)\n"
 
 #if defined(HAVE_TCP_CONGESTION)
+#if defined(_WIN32)
+                           "  -C, --congestion <algo>   set TCP congestion control algorithm: cubic,\n"
+                           "                            newreno (reno), ctcp, dctcp, ledbat, bbr2 (bbr)\n"
+#else
                            "  -C, --congestion <algo>   set TCP congestion control algorithm (Linux and FreeBSD only)\n"
+#endif /* _WIN32 */
 #endif /* HAVE_TCP_CONGESTION */
                            "  -M, --set-mss   #         set TCP/SCTP maximum segment size (MTU - 40 bytes)\n"
                            "  -N, --no-delay            set TCP/SCTP no delay, disabling Nagle's Algorithm\n"
@@ -210,7 +230,11 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
 #if defined(HAVE_FLOWLABEL)
                            "  -L, --flowlabel N         set the IPv6 flow label (only supported on Linux)\n"
 #endif /* HAVE_FLOWLABEL */
+#if defined(_WIN32)
+                           "  -Z, --zerocopy            remote-end only option: with -R, the server sends with 'zero copy'\n"
+#else /* _WIN32 */
                            "  -Z, --zerocopy            use a 'zero copy' method of sending data\n"
+#endif /* _WIN32 */
 #if defined(HAVE_MSG_TRUNC)
                            "  --skip-rx-copy            ignore received messages using MSG_TRUNC option\n"
 #else /* !HAVE_MSG_TRUNC */
@@ -221,7 +245,11 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
                            "  --extra-data str          data string to include in client and server JSON\n"
                            "  --get-server-output       get results from server\n"
                            "  --udp-counters-64bit      use 64-bit counters in UDP test packets\n"
+#if defined(_WIN32)
+                           "  --gsro                    enable UDP segmentation offload for sending (client-only option)\n"
+#else /* _WIN32 */
                            "  --gsro                    enable UDP GSO/GRO on both client and server (client-only option)\n"
+#endif /* _WIN32 */
                            "  --repeating-payload       use repeating pattern in payload, instead of\n"
                            "                            randomized payload (like in iperf2)\n"
 #if defined(HAVE_DONT_FRAGMENT)

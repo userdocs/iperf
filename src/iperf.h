@@ -63,6 +63,15 @@
 
 #include "iperf_pthread.h"
 
+/* iperf3 sends errno values to its peer, which expects the Linux numbers. */
+#if defined(_WIN32)
+#define ERRNO_TO_WIRE(err) iperf_win32_errno_to_wire(err)
+#define ERRNO_FROM_WIRE(err) iperf_win32_errno_from_wire(err)
+#else
+#define ERRNO_TO_WIRE(err) (err)
+#define ERRNO_FROM_WIRE(err) (err)
+#endif /* _WIN32 */
+
 /*
  * Atomic types highly desired, but if not, we approximate what we need
  * with normal integers and warn.
@@ -113,6 +122,8 @@ struct iperf_interval_results
     struct tcp_info tcpInfo; /* getsockopt(TCP_INFO) for Linux, {Free,Net,Open}BSD */
 #elif (defined(__APPLE__) && defined(__MACH__))  && defined(TCP_CONNECTION_INFO)
     struct tcp_connection_info tcpConnInfo;
+#elif defined(_WIN32)
+    struct iperf_win32_tcpinfo win32_tcpinfo;
 #else
     /* Just placeholders, never accessed. */
     char *tcpInfo;
@@ -143,10 +154,13 @@ struct iperf_stream_result
     long stream_reorder;
     long stream_max_rtt;
     long stream_min_rtt;
-    long stream_sum_rtt;
+    int64_t stream_sum_rtt;
     int stream_count_rtt;
     long stream_max_snd_cwnd;
     long stream_max_snd_wnd;
+#if defined(_WIN32)
+    struct iperf_win32_tcpinfo win32_tcpinfo;   /* running copy */
+#endif
     struct iperf_time start_time;
     struct iperf_time end_time;
     struct iperf_time start_time_fixed;
@@ -340,6 +354,11 @@ struct iperf_test
     int       mapped_v4;
     int       listener;
     int       prot_listener;
+#if defined(_WIN32)
+    /* A stream thread could not send with --gsro, so the main thread ends the
+     * test. See iperf_win32_note_send_error(). */
+    volatile long win32_send_errno;
+#endif /* _WIN32 */
 
     int	      ctrl_sck_mss;			/* MSS for the control channel */
 

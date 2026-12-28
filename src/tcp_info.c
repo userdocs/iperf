@@ -40,7 +40,7 @@
  *
  * OSX has no support.
  *
- * I think MS Windows does support TCP_INFO, but iperf3 does not currently support Windows.
+ * Windows has SIO_TCP_INFO instead, see win32/win32_tcpinfo.c.
  */
 
 #include <stdio.h>
@@ -60,7 +60,9 @@
 int
 has_tcpinfo(void)
 {
-#if (defined(linux) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)) \
+#if defined(_WIN32)
+    return 1;
+#elif (defined(linux) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)) \
 	&& defined(TCP_INFO)
     return 1;
 #elif (defined(__APPLE__) && defined(__MACH__)) && defined(TCP_CONNECTION_INFO)
@@ -74,7 +76,9 @@ has_tcpinfo(void)
 int
 has_tcpinfo_retransmits(void)
 {
-#if defined(linux) && defined(TCP_MD5SIG)
+#if defined(_WIN32)
+    return 1;
+#elif defined(linux) && defined(TCP_MD5SIG)
     /* TCP_MD5SIG doesn't actually have anything to do with TCP
     ** retransmits, it just showed up in the same rev of the header
     ** file.  If it's present then struct tcp_info has the
@@ -98,7 +102,21 @@ has_tcpinfo_retransmits(void)
 void
 save_tcpinfo(struct iperf_stream *sp, struct iperf_interval_results *irp)
 {
-#if (defined(linux) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)) && \
+#if defined(_WIN32)
+    struct iperf_win32_tcpinfo *info = &sp->result->win32_tcpinfo;
+
+    /* A failed reading repeats the last one: a -1 would spoil the RTT figures. */
+    if (iperf_win32_read_tcpinfo(sp->socket, info) < 0 && sp->test->debug) {
+	printf("SIO_TCP_INFO failed: %d\n", WSAGetLastError());
+    }
+    irp->win32_tcpinfo = *info;
+
+    if (sp->test->debug) {
+	printf("snd_cwnd %ld snd_wnd %ld rtt %ld\n",
+	       info->snd_cwnd, info->snd_wnd, info->rtt);
+    }
+
+#elif (defined(linux) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)) && \
 	defined(TCP_INFO)
     socklen_t tcp_info_length = sizeof(struct tcp_info);
 
@@ -131,7 +149,9 @@ save_tcpinfo(struct iperf_stream *sp, struct iperf_interval_results *irp)
 long
 get_total_retransmits(struct iperf_interval_results *irp)
 {
-#if defined(linux) && defined(TCP_MD5SIG)
+#if defined(_WIN32)
+    return irp->win32_tcpinfo.retransmits;
+#elif defined(linux) && defined(TCP_MD5SIG)
     return irp->tcpInfo.tcpi_total_retrans;
 #elif defined(__FreeBSD__) && __FreeBSD_version >= 600000
     return irp->tcpInfo.tcpi_snd_rexmitpack;
@@ -151,7 +171,9 @@ get_total_retransmits(struct iperf_interval_results *irp)
 long
 get_snd_cwnd(struct iperf_interval_results *irp)
 {
-#if defined(linux) && defined(TCP_MD5SIG)
+#if defined(_WIN32)
+    return irp->win32_tcpinfo.snd_cwnd;
+#elif defined(linux) && defined(TCP_MD5SIG)
     return (long)irp->tcpInfo.tcpi_snd_cwnd * irp->tcpInfo.tcpi_snd_mss;
 #elif defined(__FreeBSD__) && __FreeBSD_version >= 600000
     return irp->tcpInfo.tcpi_snd_cwnd;
@@ -173,7 +195,9 @@ get_snd_cwnd(struct iperf_interval_results *irp)
 long
 get_snd_wnd(struct iperf_interval_results *irp)
 {
-#if !defined(HAVE_TCP_INFO_SND_WND)
+#if defined(_WIN32)
+    return irp->win32_tcpinfo.snd_wnd;
+#elif !defined(HAVE_TCP_INFO_SND_WND)
     return -1;
 #elif defined(linux) && defined(TCP_MD5SIG)
     return irp->tcpInfo.tcpi_snd_wnd;
@@ -197,7 +221,9 @@ get_snd_wnd(struct iperf_interval_results *irp)
 long
 get_rtt(struct iperf_interval_results *irp)
 {
-#if defined(linux) && defined(TCP_MD5SIG)
+#if defined(_WIN32)
+    return irp->win32_tcpinfo.rtt;
+#elif defined(linux) && defined(TCP_MD5SIG)
     return irp->tcpInfo.tcpi_rtt;
 #elif defined(__FreeBSD__) && __FreeBSD_version >= 600000
     return irp->tcpInfo.tcpi_rtt;
@@ -240,7 +266,9 @@ get_rttvar(struct iperf_interval_results *irp)
 long
 get_pmtu(struct iperf_interval_results *irp)
 {
-#if defined(linux) && defined(TCP_MD5SIG)
+#if defined(_WIN32)
+    return irp->win32_tcpinfo.pmtu;
+#elif defined(linux) && defined(TCP_MD5SIG)
     return irp->tcpInfo.tcpi_pmtu;
 #else
     return -1;

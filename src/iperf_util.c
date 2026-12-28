@@ -57,6 +57,11 @@
  */
 int readentropy(void *out, size_t outsize)
 {
+#if defined(_WIN32)
+    if (iperf_win32_entropy(out, outsize) < 0)
+        iperf_errexit(NULL, "error - failed to get random data: %s\n", strerror(errno));
+    return 0;
+#else
     FILE *frandom;
     static const char rndfile[] = "/dev/urandom";
     int is_eof = 0;
@@ -78,6 +83,7 @@ int readentropy(void *out, size_t outsize)
     }
     fclose(frandom);
     return 0;
+#endif /* _WIN32 */
 }
 
 
@@ -502,7 +508,7 @@ iperf_dump_fdset(FILE *fp, const char *str, int nfds, fd_set *fds)
  * daemon(3) implementation for systems lacking one.
  * Cobbled together from various daemon(3) implementations,
  * not intended to be general-purpose. */
-#ifndef HAVE_DAEMON
+#if !defined(HAVE_DAEMON) && !defined(_WIN32)
 int daemon(int nochdir, int noclose)
 {
     pid_t pid = 0;

@@ -31,6 +31,11 @@
 
 #include "iperf_config.h"
 
+#if defined(_WIN32)
+/* In this file read, write and close are for files only, never for sockets. */
+#define IPERF_WIN32_FILE_IO
+#endif /* _WIN32 */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,6 +94,11 @@
 #include "iperf_util.h"
 #include "iperf_locale.h"
 #include "version.h"
+
+/* Windows changes line endings in files that are not opened with this. */
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif /* O_BINARY */
 #if defined(HAVE_SSL)
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -967,7 +977,12 @@ mapped_v4_to_regular_v4(char *str)
 void
 iperf_on_connect(struct iperf_test *test)
 {
+#if defined(_WIN32)
+    /* %Z is always the local time zone here, but this is for gmtime */
+    const char* rfc1123_fmt = "%a, %d %b %Y %H:%M:%S GMT";
+#else
     const char* rfc1123_fmt = "%a, %d %b %Y %H:%M:%S %Z";
+#endif /* _WIN32 */
     char now_str[100];
     char ipr[INET6_ADDRSTRLEN];
     int port;
@@ -1197,6 +1212,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
+    static const char shortopts[] = "p:f:i:D1VJvsc:ub:t:n:k:l:P:Rw:B:M:N46S:L:ZO:F:A:T:C:dI:mhX:";
     int flag;
     int portno;
     int blksize;
@@ -1222,7 +1238,15 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
     FILE *ptr_file;
 #endif /* HAVE_SSL */
 
-    while ((flag = getopt_long(argc, argv, "p:f:i:D1VJvsc:ub:t:n:k:l:P:Rw:B:M:N46S:L:ZO:F:A:T:C:dI:mhX:", longopts, NULL)) != -1) {
+#if defined(_WIN32)
+    /* These would otherwise be "unrecognized" or "not implemented yet". */
+    if (iperf_win32_unavailable(argc, argv, shortopts, longopts) != NULL) {
+        i_errno = IEUNIMP;
+        return -1;
+    }
+#endif /* _WIN32 */
+
+    while ((flag = getopt_long(argc, argv, shortopts, longopts, NULL)) != -1) {
         switch (flag) {
             case 'p':
 		portno = atoi(optarg);
@@ -1286,6 +1310,9 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
             case 'v':
                 printf("%s (cJSON %s)\n%s\n%s\n", version, cJSON_Version(), get_system_info(),
 		       get_optional_features());
+#if defined(_WIN32)
+                iperf_win32_version_details();
+#endif
                 exit(0);
             case 's':
                 if (test->role == 'c') {
@@ -1520,6 +1547,9 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 		    i_errno = IEBADTOS;
 		    return -1;
 		}
+#if defined(_WIN32)
+		warning(iperf_win32_tos_warning(test->settings->tos));
+#endif /* _WIN32 */
 		client_flag = 1;
                 break;
 	    case OPT_DSCP:
@@ -1528,6 +1558,9 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 			i_errno = IEBADDSCP;
 			return -1;
 		}
+#if defined(_WIN32)
+		warning(iperf_win32_tos_warning(test->settings->tos));
+#endif /* _WIN32 */
 		client_flag = 1;
                 break;
 	    case OPT_EXTRA_DATA:
@@ -1731,7 +1764,8 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 #endif
 		break;
 	    case OPT_FQ_RATE:
-#if defined(HAVE_SO_MAX_PACING_RATE)
+#if defined(HAVE_SO_MAX_PACING_RATE) || defined(_WIN32)
+		/* Windows only passes it on; it is refused below if this side sends. */
 		test->settings->fqrate = unit_atof_rate(optarg);
 		if (i_errno != 0) {
                     return -1;
@@ -1837,9 +1871,29 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         return -1;
     }
 
+#if defined(_WIN32)
+    /* Windows steers only what is sent, so it cannot limit what a server hears. */
+    if (test->bind_dev) {
+        if (test->role == 's') {
+            iperf_err(test, "a server on Windows cannot bind to a network interface, which would steer only what it sends; use -B <address>");
+            i_errno = IECLIENTONLY;
+            return -1;
+        }
+        if (iperf_win32_interface(test->bind_dev) == 0) {
+            iperf_err(test, "no network interface \"%s\"", test->bind_dev);
+            i_errno = IEBINDDEV;
+            return -1;
+        }
+    }
+#endif /* _WIN32 */
+
     /* Show platform support warnings only after confirming we're in client mode */
     if (gsro_flag) {
-#if !defined(HAVE_UDP_SEGMENT) && !defined(HAVE_UDP_GRO)
+#if defined(_WIN32)
+        /* Sending is offloaded; say what is not only if this side receives. */
+        if (test->reverse || test->bidirectional)
+            warning("--gsro: Windows receives without offload; only sending uses it");
+#elif !defined(HAVE_UDP_SEGMENT) && !defined(HAVE_UDP_GRO)
         warning("--gsro requested but UDP GSO/GRO not supported on this client; will only be enabled on server if supported");
 #elif !defined(HAVE_UDP_SEGMENT)
         warning("--gsro requested but UDP GSO not supported on this client; will be enabled on server if supported");
@@ -1847,6 +1901,28 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         warning("--gsro requested but UDP GRO not supported on this client; will be enabled on server if supported");
 #endif
     }
+
+#if defined(_WIN32)
+    /* Windows cannot send with zero copy or with pacing by the network stack,
+     * or skip the copy of what it receives. What the server does is its own
+     * business. Checked here because the build without OpenSSL leaves out the
+     * checks below. */
+    if (test->role == 'c') {
+        const char *option = NULL;
+
+        if (test->zerocopy && test->mode != RECEIVER && !has_sendfile())
+            option = "-Z (--zerocopy)";
+        else if (test->settings->skip_rx_copy && test->mode != SENDER)
+            option = "--skip-rx-copy";
+        else if (test->settings->fqrate != 0 && test->mode != RECEIVER)
+            option = "--fq-rate";
+        if (option != NULL) {
+            iperf_win32_refuse(option);
+            i_errno = IEUNIMP;
+            return -1;
+        }
+    }
+#endif /* _WIN32 */
 
 #if defined(HAVE_SSL)
 
@@ -1893,7 +1969,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
      } else if (test->role == 'c' && test->zerocopy == 1 && test->mode != RECEIVER && !has_sendfile()) {
             i_errno = IENOSENDFILE; // Zerocopy required for the Client but is not supported
             return -1;
-#if !defined(HAVE_MSG_TRUNC)
+#if !defined(HAVE_MSG_TRUNC) && !defined(_WIN32)
      } else if (test->role == 'c' && test->settings->skip_rx_copy == 1 && test->mode != RECEIVER) {
             i_errno = IERVRSONLYSKIPRXCOPY;
             return -1;
@@ -2242,6 +2318,11 @@ iperf_send_mt(struct iperf_stream *sp)
             if (r == NET_SOFTERROR)
                 break;
             i_errno = IESTREAMWRITE;
+#if defined(_WIN32)
+	    /* This thread stops, and the test would go on without its data. */
+	    if (test->protocol->id == Pudp && test->settings->gso)
+		iperf_win32_note_send_error(&test->win32_send_errno, errno);
+#endif /* _WIN32 */
             return r;
         }
         test->bytes_sent += r;
@@ -2497,7 +2578,12 @@ send_parameters(struct iperf_test *test)
 	if (test->extra_data)
 	    cJSON_AddStringToObject(j, "extra_data", test->extra_data);
 	if (test->congestion)
+#if defined(_WIN32)
+	    /* The server may be Linux, which knows fewer names. */
+	    cJSON_AddStringToObject(j, "congestion", iperf_win32_congestion_wire_name(test->congestion));
+#else
 	    cJSON_AddStringToObject(j, "congestion", test->congestion);
+#endif /* _WIN32 */
 	if (test->congestion_used)
 	    cJSON_AddStringToObject(j, "congestion_used", test->congestion_used);
 	if (test->get_server_output)
@@ -2807,6 +2893,16 @@ get_parameters(struct iperf_test *test)
 	if (test->settings->rate)
 	    cJSON_AddNumberToObject(test->json_start, "target_bitrate", test->settings->rate);
 
+#if defined(_WIN32)
+	/* Settings of a sender that Windows cannot apply. */
+	if (test->mode != RECEIVER) {
+	    if ((j_p = iperf_cJSON_GetObjectItemType(j, "fqrate", cJSON_Number)) != NULL && j_p->valueint > 0)
+	        iperf_win32_server_note(test, "warning: --fq-rate is not available on Windows; this server sends without it");
+	    if ((j_p = iperf_cJSON_GetObjectItemType(j, "flowlabel", cJSON_Number)) != NULL && j_p->valueint > 0)
+	        iperf_win32_server_note(test, "warning: -L (--flowlabel) is not available on Windows; this server sends without it");
+	}
+#endif /* _WIN32 */
+
 	cJSON_Delete(j);
 
         /* Check flag / role compatibility. */
@@ -2854,11 +2950,23 @@ get_parameters(struct iperf_test *test)
         /* Ensure a sending server supports zerocpy */
         if (test->zerocopy == 1 && test->mode != RECEIVER && !has_sendfile()) {
             i_errno = IENOSENDFILE; // Zerocopy required for the Server but is not supported
+#if defined(_WIN32)
+            iperf_win32_server_note(test, "-Z (--zerocopy) is not available on Windows; the test is refused");
+            errno = 0;              /* the client is sent errno too */
+#endif /* _WIN32 */
             return -1;
         }
 
         /* Ensure a receiving server supports Skip Rx Copy in reverse/bidir modes */
-#if !defined(HAVE_MSG_TRUNC)
+#if defined(_WIN32)
+        /* It is the receiving side that would have to skip the copy. */
+        if (test->settings->skip_rx_copy == 1 && test->mode != SENDER) {
+            i_errno = IERVRSONLYSKIPRXCOPY;
+            iperf_win32_server_note(test, "--skip-rx-copy is not available on Windows; the test is refused");
+            errno = 0;
+            return -1;
+        }
+#elif !defined(HAVE_MSG_TRUNC)
         if (test->settings->skip_rx_copy == 1 && test->mode != RECEIVER) {
             i_errno = IERVRSONLYSKIPRXCOPY;
             return -1;
@@ -3369,6 +3477,18 @@ iperf_new_test()
     errno = 0;
     i_errno = 0;
 
+#if defined(_WIN32)
+    if (iperf_win32_init() < 0) {
+        i_errno = IENEWTEST;
+        return NULL;
+    }
+#if defined(HAVE_SSL)
+    /* OpenSSL would look for its configuration, which can load code, in a folder
+     * relative to the exe that other users may be able to create. */
+    OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
+#endif /* HAVE_SSL */
+#endif /* _WIN32 */
+
     test = (struct iperf_test *) malloc(sizeof(struct iperf_test));
     if (!test) {
         i_errno = IENEWTEST;
@@ -3812,6 +3932,12 @@ iperf_reset_test(struct iperf_test *test)
     test->settings->gso_dg_size = 0;
     test->settings->gso_bf_size = GSO_BF_MAX_SIZE;
     test->settings->gro_bf_size = GRO_BF_MAX_SIZE;
+#if defined(_WIN32)
+    /* A client that does not say must not get what the last one asked for. */
+    test->settings->gso = 0;
+    test->settings->gro = 0;
+    test->win32_send_errno = 0;
+#endif /* _WIN32 */
     test->settings->dont_fragment = 0;
     test->zerocopy = 0;
     test->settings->skip_rx_copy = 0;
@@ -5032,6 +5158,9 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
     TAILQ_INIT(&sp->result->interval_results);
 
     /* Create and randomize the buffer */
+#if defined(_WIN32)
+    sp->buffer_fd = -1;         /* mmap() here needs no file */
+#else
     sp->buffer_fd = mkstemp(template);
     if (sp->buffer_fd == -1) {
         i_errno = IECREATESTREAM;
@@ -5041,6 +5170,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         i_errno = IECREATESTREAM;
         goto err_exit_close_buffer;
     }
+#endif /* _WIN32 */
     size = test->settings->blksize;
     if (test->protocol->id == Pudp && test->settings->gso && (size < test->settings->gso_bf_size))
         size = test->settings->gso_bf_size;
@@ -5048,10 +5178,12 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         size = test->settings->gro_bf_size;
     if (sp->test->debug)
         printf("Buffer %d bytes\n", size);
+#if !defined(_WIN32)
     if (ftruncate(sp->buffer_fd, size) < 0) {
         i_errno = IECREATESTREAM;
         goto err_exit_close_buffer;
     }
+#endif /* _WIN32 */
     sp->buffer = (char *) mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, sp->buffer_fd, 0);
     if (sp->buffer == MAP_FAILED) {
         i_errno = IECREATESTREAM;
@@ -5066,7 +5198,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
     sp->rcv = test->protocol->recv;
 
     if (test->diskfile_name != (char*) 0) {
-        sp->diskfile_fd = open(test->diskfile_name, sender ? O_RDONLY : (O_WRONLY|O_CREAT|O_TRUNC), S_IRUSR|S_IWUSR);
+        sp->diskfile_fd = open(test->diskfile_name, O_BINARY | (sender ? O_RDONLY : (O_WRONLY|O_CREAT|O_TRUNC)), S_IRUSR|S_IWUSR);
         if (sp->diskfile_fd == -1) {
             i_errno = IEFILE;
             goto err_exit_munmap_buffer;
@@ -5099,8 +5231,11 @@ err_exit_close_diskfile:
 err_exit_munmap_buffer:
     munmap(sp->buffer, sp->test->settings->blksize);
 err_exit_close_buffer:
-    close(sp->buffer_fd);
+    if (sp->buffer_fd >= 0)
+        close(sp->buffer_fd);
+#if !defined(_WIN32)
 err_exit_free_result:
+#endif /* _WIN32 */
     free(sp->result);
 err_exit_free_sp:
     free(sp);
@@ -5150,9 +5285,17 @@ iperf_init_stream(struct iperf_stream *sp, struct iperf_test *test)
 {
     int opt;
     socklen_t len;
+    int data_socket = sp->socket;
+
+#if defined(_WIN32)
+    /* The streams of a UDP server can share a socket (win32_udp.c). Then
+     * sp->socket only stands for this one, and has the client's address. */
+    if (iperf_win32_udp_active())
+        data_socket = iperf_win32_udp_socket();
+#endif /* _WIN32 */
 
     len = sizeof(struct sockaddr_storage);
-    if (getsockname(sp->socket, (struct sockaddr *) &sp->local_addr, &len) < 0) {
+    if (getsockname(data_socket, (struct sockaddr *) &sp->local_addr, &len) < 0) {
         i_errno = IEINITSTREAM;
         return -1;
     }
@@ -5175,7 +5318,7 @@ iperf_init_stream(struct iperf_stream *sp, struct iperf_test *test)
          */
 #if defined(IP_MTU_DISCOVER) /* Linux version of IP_DONTFRAG */
         opt = IP_PMTUDISC_DO;
-        if (setsockopt(sp->socket, IPPROTO_IP, IP_MTU_DISCOVER, &opt, sizeof(opt)) < 0) {
+        if (setsockopt(data_socket, IPPROTO_IP, IP_MTU_DISCOVER, &opt, sizeof(opt)) < 0) {
             i_errno = IESETDONTFRAGMENT;
             return -1;
         }
@@ -5189,7 +5332,7 @@ iperf_init_stream(struct iperf_stream *sp, struct iperf_test *test)
 #else
 #if defined(IP_DONTFRAGMENT) /* Windows does IP_DONTFRAGMENT */
         opt = 1;
-        if (setsockopt(sp->socket, IPPROTO_IP, IP_DONTFRAGMENT, &opt, sizeof(opt)) < 0) {
+        if (setsockopt(data_socket, IPPROTO_IP, IP_DONTFRAGMENT, &opt, sizeof(opt)) < 0) {
             i_errno = IESETDONTFRAGMENT;
             return -1;
         }
@@ -5326,6 +5469,10 @@ diskfile_recv(struct iperf_stream *sp)
 void
 iperf_catch_sigend(void (*handler)(int))
 {
+#if defined(_WIN32)
+    iperf_win32_catch_sigend(handler);
+    return;
+#endif /* _WIN32 */
 #ifdef SIGINT
     signal(SIGINT, handler);
 #endif
@@ -5367,6 +5514,10 @@ iperf_got_sigend(struct iperf_test *test, int sig)
     if (test->ctrl_sck >= 0) {
 	iperf_set_test_state(test, (test->role == 'c') ? CLIENT_TERMINATE : SERVER_TERMINATE);
 	(void) Nwrite(test->ctrl_sck, (char*) &test->state, sizeof(signed char), Ptcp);
+#if defined(_WIN32)
+	iperf_win32_flush_close(test->ctrl_sck);
+	test->ctrl_sck = -1;
+#endif /* _WIN32 */
     }
     i_errno = (test->role == 'c') ? IECLIENTTERM : IESERVERTERM;
 
@@ -5396,8 +5547,10 @@ iperf_create_pidfile(struct iperf_test *test)
 {
     if (test->pidfile) {
 	int fd;
+#if !defined(_WIN32)
 	int flags;
-	char buf[8];
+#endif /* _WIN32 */
+	char buf[8] = "";
 
 	/* See if the file already exists and we can read it. */
 	fd = open(test->pidfile, O_RDONLY, 0);
@@ -5439,11 +5592,15 @@ iperf_create_pidfile(struct iperf_test *test)
 	 * at the pidfile path, or a privileged iperf3 would truncate and
 	 * overwrite whatever file the link points to.
 	 */
+#if defined(_WIN32)
+	fd = iperf_win32_open_nofollow(test->pidfile);
+#else
 	flags = O_WRONLY | O_CREAT | O_TRUNC;
 #if defined(O_NOFOLLOW)
 	flags |= O_NOFOLLOW;
 #endif /* O_NOFOLLOW */
 	fd = open(test->pidfile, flags, S_IRUSR|S_IWUSR);
+#endif /* _WIN32 */
 	if (fd < 0) {
 	    /*
 	     * We never created the file, so don't let the exit path
@@ -5622,6 +5779,9 @@ iperf_setaffinity(struct iperf_test *test, int affinity)
 	HANDLE process = GetCurrentProcess();
 	DWORD_PTR processAffinityMask;
 
+#if defined(_WIN32)
+	errno = EINVAL;		/* the reason, if this fails */
+#endif /* _WIN32 */
 	if (affinity < 0 || affinity >= (int) (sizeof(DWORD_PTR) * 8)) {
 		i_errno = IEAFFINITY;
 		return -1;

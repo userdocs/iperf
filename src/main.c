@@ -109,6 +109,11 @@ main(int argc, char **argv)
         err("couldn't change CPU affinity");
 #endif
 
+#if defined(_WIN32)
+    /* Here and not in the library: the console belongs to the program. */
+    iperf_win32_utf8_console();
+#endif /* _WIN32 */
+
     test = iperf_new_test();
     if (!test)
         iperf_errexit(NULL, "create new test error - %s", iperf_strerror(i_errno));
@@ -150,7 +155,9 @@ run(struct iperf_test *test)
 	iperf_got_sigend(test, signed_sig);
 
     /* Ignore SIGPIPE to simplify error handling */
+#ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     switch (test->role) {
         case 's':
@@ -208,7 +215,9 @@ run(struct iperf_test *test)
     }
 
     iperf_catch_sigend(SIG_DFL);
+#ifdef SIGPIPE
     signal(SIGPIPE, SIG_DFL);
+#endif
 
     return 0;
 }

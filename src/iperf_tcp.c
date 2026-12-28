@@ -333,6 +333,14 @@ iperf_tcp_listen(struct iperf_test *test)
         test->listener = s;
     }
 
+#if defined(_WIN32)
+    /* Windows sets the algorithm only before a connection exists. Accepted
+     * sockets take it from the listener, which is replaced after each test.
+     * A failure is ignored here: each stream warns about it. */
+    if (test->congestion)
+        setsockopt(s, IPPROTO_TCP, TCP_CONGESTION, test->congestion, strlen(test->congestion));
+#endif /* _WIN32 */
+
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf_actual, &optlen) < 0) {
@@ -414,6 +422,18 @@ iperf_tcp_connect(struct iperf_test *test)
     }
 
     /* Set socket options */
+#if defined(_WIN32)
+    /* Windows sets the algorithm only before connecting. */
+    if (test->congestion &&
+        setsockopt(s, IPPROTO_TCP, TCP_CONGESTION, test->congestion, strlen(test->congestion)) < 0) {
+        saved_errno = errno;
+        close(s);
+        freeaddrinfo(server_res);
+        errno = saved_errno;
+        i_errno = IESETCONGESTION;
+        return -1;
+    }
+#endif /* _WIN32 */
     if (test->no_delay) {
         opt = 1;
         if (setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
@@ -426,6 +446,16 @@ iperf_tcp_connect(struct iperf_test *test)
         }
     }
     if ((opt = test->settings->mss)) {
+#if defined(_WIN32)
+        /* Windows cannot limit packets to less than the IPv6 minimum of 1280. */
+        if (server_res->ai_family == AF_INET6 && opt < 1220) {
+	    close(s);
+	    freeaddrinfo(server_res);
+	    errno = EINVAL;
+            i_errno = IESETMSS;
+            return -1;
+        }
+#endif /* _WIN32 */
         if (setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
 	    saved_errno = errno;
 	    close(s);

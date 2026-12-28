@@ -90,6 +90,9 @@ int
 timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
     int timeout)
 {
+#if defined(_WIN32)
+	return iperf_win32_timeout_connect(s, name, namelen, timeout);
+#else
 	struct pollfd pfd;
 	socklen_t optlen;
 	int flags, optval;
@@ -123,6 +126,7 @@ timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
 		ret = -1;
 
 	return (ret);
+#endif /* _WIN32 */
 }
 
 /* netdial and netannounce code comes from libtask: http://swtch.com/libtask/
@@ -132,7 +136,9 @@ timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
 int
 bind_to_device(int s, int domain, const char *bind_dev)
 {
-#if defined(HAVE_SO_BINDTODEVICE)
+#if defined(_WIN32)
+    return iperf_win32_bind_to_device(s, bind_dev);
+#elif defined(HAVE_SO_BINDTODEVICE)
     return setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, bind_dev, IFNAMSIZ);
 #elif defined(HAVE_IP_BOUND_IF)
     int opt;
@@ -327,6 +333,7 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
         return -1;
     }
 
+#if !defined(_WIN32)
     if (bind_dev) {
 #if defined(HAVE_SO_BINDTODEVICE)
         if (setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE,
@@ -340,6 +347,7 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
             return -1;
         }
     }
+#endif /* !_WIN32 */
 
     opt = 1;
     if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
@@ -374,6 +382,17 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
 	}
     }
 #endif /* IPV6_V6ONLY */
+
+#if defined(_WIN32)
+    /* After IPV6_V6ONLY, so that a dual-stack socket gets both options. */
+    if (bind_dev && bind_to_device(s, domain, bind_dev) < 0) {
+        saved_errno = errno;
+        close(s);
+        freeaddrinfo(res);
+        errno = saved_errno;
+        return -1;
+    }
+#endif /* _WIN32 */
 
     if (bind(s, (struct sockaddr *) res->ai_addr, res->ai_addrlen) < 0) {
         saved_errno = errno;
@@ -767,6 +786,13 @@ Nwrite_gso(int fd, const char *buf, size_t count, int prot, uint16_t gso_size)
 	}
 	return r;
 }
+#elif defined(_WIN32)
+/* The socket splits what is written to it (UDP_SEND_MSG_SIZE). */
+int
+Nwrite_gso(int fd, const char *buf, size_t count, int prot, uint16_t gso_size)
+{
+	return Nwrite(fd, buf, count, prot);
+}
 #else
 int
 Nwrite_gso(int fd, const char *buf, size_t count, int prot, uint16_t gso_size)
@@ -859,6 +885,9 @@ Nsendfile(int fromfd, int tofd, const char *buf, size_t count)
 int
 setnonblocking(int fd, int nonblocking)
 {
+#if defined(_WIN32)
+    return iperf_win32_setnonblocking(fd, nonblocking);
+#else
     int flags, newflags;
 
     flags = fcntl(fd, F_GETFL, 0);
@@ -876,6 +905,7 @@ setnonblocking(int fd, int nonblocking)
 	    return -1;
 	}
     return 0;
+#endif /* _WIN32 */
 }
 
 /****************************************************************************/
