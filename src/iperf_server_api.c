@@ -288,6 +288,9 @@ iperf_handle_message_server(struct iperf_test *test)
              * client asks. */
             if (iperf_win32_send_error(&test->win32_send_errno) != 0)
                 break;
+            /* Closing the sockets below discards what has arrived and is not
+             * read yet: the end of a file, if the client was quick. */
+            iperf_win32_drain_receivers(test);
 #endif /* _WIN32 */
             test->done = 1;
             cpu_util(test->cpu_util);

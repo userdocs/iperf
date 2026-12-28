@@ -90,6 +90,49 @@ iperf_win32_stop_senders(struct iperf_test *test)
             sp->thread_created = 0;
 }
 
+/* Has data arrived on this TCP socket that nothing has read yet? */
+static int
+tcp_unread(int s)
+{
+    int type = 0, len = sizeof(type);
+    u_long unread = 0;
+
+    if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char *) &type, &len) != 0 || type != SOCK_STREAM)
+        return 0;
+    return ioctlsocket(s, FIONREAD, &unread) == 0 && unread != 0;
+}
+
+/*
+ * The client has said that it sent everything, and the server is about to
+ * close the sockets of the streams, which discards what their threads have not
+ * read. For a test that writes what it receives to a file (-F), wait until
+ * those threads have read all that has arrived, or the file can lack its end:
+ * the client ends the test within milliseconds of its last send. Call this
+ * while the threads still run, before the test is marked as done. The wait has
+ * a limit, for a thread that no longer reads.
+ */
+#define DRAIN_WAIT_MS 500
+
+void
+iperf_win32_drain_receivers(struct iperf_test *test)
+{
+    ULONGLONG start = GetTickCount64();
+    struct iperf_stream *sp;
+    int unread;
+
+    if (test->diskfile_name == NULL)
+        return;
+    for (;;) {
+        unread = 0;
+        SLIST_FOREACH(sp, &test->streams, streams)
+            if (!sp->sender && sp->thread_created == 1 && tcp_unread(sp->socket))
+                unread = 1;
+        if (!unread || GetTickCount64() - start >= DRAIN_WAIT_MS)
+            return;
+        Sleep(1);
+    }
+}
+
 /*
  * Sleep so that a stream thread that is pacing its sends can be stopped:
  * iperf_win32_wake_workers() ends the sleep at once, and the slices catch flags

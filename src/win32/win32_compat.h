@@ -193,6 +193,8 @@ void iperf_win32_rearm_wake(void);      /* for a new test */
 struct iperf_test;
 /* Stop and join the sending stream threads, before their totals are read. */
 void iperf_win32_stop_senders(struct iperf_test *test);
+/* With -F, wait until the receiving threads have read what has arrived. */
+void iperf_win32_drain_receivers(struct iperf_test *test);
 
 /*
  * Ctrl+C. Windows reports it on a thread of its own, where the handler could not

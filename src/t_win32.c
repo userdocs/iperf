@@ -3693,6 +3693,95 @@ test_stop_senders(void)
     assert(best < 40);
 }
 
+/* A thread that reads what has arrived on a stream late, as on a busy computer. */
+struct late_reader {
+    struct iperf_stream sp;
+    int wait_ms, want;
+    volatile int got;
+};
+
+static void *
+late_read(void *arg)
+{
+    struct late_reader *r = arg;
+    char buf[8];
+    int n;
+
+    Sleep(r->wait_ms);
+    while (r->got < r->want && (n = (int) iperf_win32_recv(r->sp.socket, buf, sizeof(buf), 0)) > 0)
+        r->got += n;
+    return NULL;
+}
+
+static int
+unread_bytes(int s)
+{
+    u_long n = 0;
+
+    assert(ioctlsocket(s, FIONREAD, &n) == 0);
+    return (int) n;
+}
+
+/* At the end of a test the server closes the sockets of the streams, which
+ * discards what has arrived and is not read yet. A test that writes a file
+ * must wait for its threads to read that first, or the file lacks its end.
+ * Other tests do not wait, and no test waits for long. */
+static void
+test_drain_receivers(void)
+{
+    static char name[] = "a file";
+    struct late_reader reader = {0};
+    struct iperf_stream sender = {0};
+    struct iperf_test *test = iperf_new_test();
+    double start, took = 1e9;
+    int run, p[2];
+
+    assert(test != NULL && iperf_defaults(test) == 0);
+    tcp_pair(p);
+    assert(iperf_win32_send(p[0], "the end", 7, 0) == 7);
+    while (unread_bytes(p[1]) != 7)
+        Sleep(1);
+    reader.sp.socket = p[1];
+    reader.sp.thread_created = 1;
+    reader.want = 7;
+    reader.wait_ms = 100;
+    sender.sender = 1;
+    sender.socket = p[0];
+    sender.thread_created = 1;
+    SLIST_INSERT_HEAD(&test->streams, &reader.sp, streams);
+    SLIST_INSERT_HEAD(&test->streams, &sender, streams);
+
+    /* Without -F nothing needs what is unread. Nobody reads yet, so a call
+     * that waited would take its whole limit of 500 ms. A busy computer can
+     * be late on its own: up to ten tries for one good one. */
+    for (run = 0; run < 10 && took >= 400; run++) {
+        start = now_ms();
+        iperf_win32_drain_receivers(test);
+        took = now_ms() - start;
+    }
+    assert(unread_bytes(p[1]) == 7 && took < 400);
+
+    /* With -F it waits, but gives up if nobody reads. */
+    test->diskfile_name = name;
+    start = now_ms();
+    iperf_win32_drain_receivers(test);
+    took = now_ms() - start;
+    assert(unread_bytes(p[1]) == 7 && took >= 400);
+
+    /* The thread reads 100 ms from now: the call comes back when it has. Calls
+     * that did not wait would all be over before that. */
+    assert(pthread_create(&reader.sp.thr, NULL, late_read, &reader) == 0);
+    for (run = 0; run < 10 && unread_bytes(p[1]) != 0; run++)
+        iperf_win32_drain_receivers(test);
+    assert(unread_bytes(p[1]) == 0);
+    assert(pthread_join(reader.sp.thr, NULL) == 0 && reader.got == 7);
+
+    SLIST_INIT(&test->streams);         /* they are not the test's to free */
+    test->diskfile_name = NULL;
+    iperf_free_test(test);
+    close_pair(p);
+}
+
 /* Many tests wait for the product without a limit of their own. Should one never
  * come back, say which it was and end, rather than hang. The limit is for one
  * test: RUN starts it again, so that a slow computer does not reach it over the
@@ -4915,6 +5004,7 @@ main(int argc, char **argv)
     RUN(test_worker_sleep_stops);
     RUN(test_worker_sleep_wakes);
     RUN(test_stop_senders);
+    RUN(test_drain_receivers);
     RUN(test_fine_timer);
     RUN(test_short_sleeps);
     RUN(test_process_exists);
