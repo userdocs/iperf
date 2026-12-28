@@ -119,8 +119,9 @@ Linux, removes it.
 turns on the loopback address of one computer: one TCP stream, blocks of 128 KB,
 three rounds of 10 seconds. It prints the processor's name and a table with
 the median of each, iperf3's share of ntttcp's rate, and how many processors
-both ends of a test kept busy. ntttcp is measured twice, with blocking calls
-and with `-a 2`, which keeps two overlapped receives and sends waiting.
+the sender and the receiver kept busy. ntttcp is measured twice, with blocking
+calls and with `-a 2`, which keeps two overlapped receives and sends waiting.
+`-Iperf3Also '-w 1M', '-l 64K'` adds a row of iperf3 for each set of options.
 
 ```powershell
 contrib\windows\compare-ntttcp.ps1 -Ntttcp C:\path\to\ntttcp.exe
@@ -129,7 +130,8 @@ contrib\windows\compare-ntttcp.ps1 -Ntttcp C:\path\to\ntttcp.exe
 This compares how the two programs use Windows, not a network: nothing leaves
 the computer. `test-compare-ntttcp.ps1` tests the script without ntttcp. On
 GitHub the jobs `windows-ntttcp-1` to `windows-ntttcp-4` run both, each on a
-runner of its own with five rounds, and show the table in their summaries.
+runner of its own, with further rows of iperf3 for larger socket buffers and
+other block sizes, and show the table in their summaries.
 Which program is faster has differed from one runner to the next, so read all
 four.
 

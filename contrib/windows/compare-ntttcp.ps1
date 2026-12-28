@@ -18,6 +18,9 @@ param(
     [int]$Seconds = 10,
     [int]$Rounds = 3,
     [int]$Port = 5301,
+    # More rows of iperf3, each with these options added, such as '-w 1M'. They
+    # show what a setting of the sender changes; -l replaces the block size.
+    [string[]]$Iperf3Also = @(),
     # For the unit tests: called with the name of a row instead of running a
     # program, and returns bits per second.
     [scriptblock]$Measure,
@@ -38,11 +41,21 @@ $block = '128K'
 $work = Join-Path ([IO.Path]::GetTempPath()) "iperf3-compare-ntttcp-$PID"
 
 # The rows of the table, in the order of their turns.
-$rows = [ordered]@{
-    'iperf3'      = "iperf3 -c $address -l $block"
-    'ntttcp'      = "ntttcp -m 1,*,$address -l $block"
-    'ntttcp -a 2' = "ntttcp -m 1,*,$address -l $block -a 2"
+# The options of an iperf3 client for a row with these added ones.
+function Get-Iperf3Options([string]$More) {
+    $added = @($More -split ' ' | Where-Object { $_ })
+    if ($added -contains '-l') { return $added }
+    return @('-l', $block) + $added
 }
+
+$rows = [ordered]@{ 'iperf3' = "iperf3 -c $address -l $block" }
+$also = @{}         # the added options of each further row of iperf3
+foreach ($more in $Iperf3Also) {
+    $also["iperf3 $more"] = $more
+    $rows["iperf3 $more"] = "iperf3 -c $address $((Get-Iperf3Options $more) -join ' ')"
+}
+$rows['ntttcp'] = "ntttcp -m 1,*,$address -l $block"
+$rows['ntttcp -a 2'] = "ntttcp -m 1,*,$address -l $block -a 2"
 
 function Write-Summary([string[]]$Lines) {
     if (-not [string]::IsNullOrWhiteSpace($SummaryPath)) {
@@ -77,10 +90,15 @@ function Get-ToolOutput([string]$Name) {
     return ($text -join ' / ')
 }
 
-# The processor time that the processes of one measurement used, in seconds.
-$script:cpuSeconds = 0.0
-function Add-CpuTime($Process) {
-    try { $script:cpuSeconds += $Process.TotalProcessorTime.TotalSeconds } catch { }
+# The processor time that each end of one measurement used, in seconds. The end
+# that keeps one processor busy is the one that limits the rate.
+$script:cpuSender = 0.0
+$script:cpuReceiver = 0.0
+function Add-CpuTime($Process, [switch]$Sender) {
+    try {
+        $used = $Process.TotalProcessorTime.TotalSeconds
+        if ($Sender) { $script:cpuSender += $used } else { $script:cpuReceiver += $used }
+    } catch { }
 }
 
 function Stop-Tool($Process) {
@@ -102,12 +120,12 @@ function Read-NtttcpRate([string]$Xml) {
     return 8 * [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
 }
 
-function Measure-Iperf3 {
+function Measure-Iperf3([string]$More = '') {
     $server = Start-Tool 'iperf3-server' $Iperf3 @('-s', '-1', '-B', $address, '-p', "$Port")
     try {
         Start-Sleep -Seconds 1
-        $client = Start-Tool 'iperf3-client' $Iperf3 @('-c', $address, '-p', "$Port", '-t', "$Seconds", '-l', $block, '-J')
-        try { Wait-Tool $client 'iperf3-client' ($Seconds + 30) } finally { Stop-Tool $client; Add-CpuTime $client }
+        $client = Start-Tool 'iperf3-client' $Iperf3 (@('-c', $address, '-p', "$Port", '-t', "$Seconds") + (Get-Iperf3Options $More) + @('-J'))
+        try { Wait-Tool $client 'iperf3-client' ($Seconds + 30) } finally { Stop-Tool $client; Add-CpuTime $client -Sender }
         Wait-Tool $server 'iperf3-server' 15
     } finally { Stop-Tool $server; Add-CpuTime $server }
     return Read-Iperf3Rate (Get-Content -Raw -LiteralPath (Join-Path $work 'iperf3-client.out'))
@@ -121,19 +139,21 @@ function Measure-Ntttcp([string[]]$More) {
     try {
         Start-Sleep -Seconds 2
         $sender = Start-Tool 'ntttcp-sender' $Ntttcp (@('-s') + $common)
-        try { Wait-Tool $sender 'ntttcp-sender' ($Seconds + 60) } finally { Stop-Tool $sender; Add-CpuTime $sender }
+        try { Wait-Tool $sender 'ntttcp-sender' ($Seconds + 60) } finally { Stop-Tool $sender; Add-CpuTime $sender -Sender }
         Wait-Tool $receiver 'ntttcp-receiver' 30
     } finally { Stop-Tool $receiver; Add-CpuTime $receiver }
     return Read-NtttcpRate (Get-Content -Raw -LiteralPath $xml)
 }
 
 function Measure-Row([string]$Name) {
-    $script:cpuSeconds = 0.0
+    $script:cpuSender = 0.0
+    $script:cpuReceiver = 0.0
     if ($null -ne $Measure) { return [double](& $Measure $Name) }
     switch ($Name) {
         'iperf3'      { return Measure-Iperf3 }
         'ntttcp'      { return Measure-Ntttcp @() }
         'ntttcp -a 2' { return Measure-Ntttcp @('-a', '2') }
+        default       { return Measure-Iperf3 $also[$Name] }
     }
 }
 
@@ -163,10 +183,12 @@ if ($FunctionsOnly) { return }
 
 New-Item -ItemType Directory -Force $work | Out-Null
 $rates = @{}
-$cores = @{}        # processors kept busy: processor time by test time
+$cores = @{}        # processors kept busy by the sender: processor time by test time
+$coresReceiver = @{}
 foreach ($name in $rows.Keys) {
     $rates[$name] = [Collections.Generic.List[double]]::new()
     $cores[$name] = [Collections.Generic.List[double]]::new()
+    $coresReceiver[$name] = [Collections.Generic.List[double]]::new()
 }
 $failures = [Collections.Generic.List[string]]::new()
 try {
@@ -175,8 +197,9 @@ try {
             try {
                 $rate = Measure-Row $name
                 $rates[$name].Add($rate)
-                $cores[$name].Add($script:cpuSeconds / $Seconds)
-                Write-Host "round ${round}: $name $(Format-Gbit $rate) Gbit/s, $(($script:cpuSeconds / $Seconds).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) processors busy"
+                $cores[$name].Add($script:cpuSender / $Seconds)
+                $coresReceiver[$name].Add($script:cpuReceiver / $Seconds)
+                Write-Host "round ${round}: $name $(Format-Gbit $rate) Gbit/s"
             } catch {
                 $failures.Add("round ${round}: ${name}: $($_.Exception.Message)")
                 Write-Host "round ${round}: $name FAILED: $($_.Exception.Message)"
@@ -194,7 +217,7 @@ foreach ($name in $rows.Keys) {
 $lines = @(
     '## iperf3 and ntttcp on loopback'
     ''
-    "One TCP stream, blocks of 128 KB, $Seconds s each, in turns. Gbit/s as the receiver counted; processors busy is the processor time of both ends by the test time."
+    "One TCP stream, blocks of 128 KB, $Seconds s each, in turns. Gbit/s as the receiver counted. Processors busy is the processor time of the sender + that of the receiver, by the test time: the end near 1.0 limits the rate."
     ''
     "Processor: $(Get-Processor)"
     ''
@@ -208,7 +231,8 @@ foreach ($name in $rows.Keys) {
         '{0:0} %' -f (100 * $medians[$name] / $medians['ntttcp'])
     } else { '' }
     $busy = if ($cores[$name].Count -gt 0) {
-        (Get-Median $cores[$name].ToArray()).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+        (Get-Median $cores[$name].ToArray()).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) + ' + ' +
+            (Get-Median $coresReceiver[$name].ToArray()).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
     } else { '' }
     $lines += "| $name | ``$($rows[$name] -replace '\|', '\|')`` | $each | $median | $share | $busy |"
 }
