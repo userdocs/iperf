@@ -4289,6 +4289,31 @@ exit_on_signal(int sig)
     exit(sig == SIGINT ? 0 : 1);
 }
 
+/* When the thread that Windows makes for a console event first ran here. */
+static volatile ULONGLONG event_tick;
+
+/* Windows calls the handler that was added last first. This one only looks at
+ * the clock and leaves the event to the handler of iperf3. */
+static BOOL WINAPI
+note_event(DWORD type)
+{
+    (void) type;
+    if (event_tick == 0)
+        event_tick = GetTickCount64();
+    return FALSE;
+}
+
+/* As exit_on_signal, and says when the event came and when the main thread saw
+ * it. With the ticks that t_win32_break prints, a slow stop shows which of its
+ * three steps was slow: the event's thread, the main thread, or the exit. */
+static void
+exit_on_signal_with_ticks(int sig)
+{
+    printf("signal %d: the event's thread ran at tick %llu, the main thread saw it at tick %llu\n",
+           sig, (unsigned long long) event_tick, (unsigned long long) GetTickCount64());
+    exit(sig == SIGINT ? 0 : 1);
+}
+
 /* For contrib/windows/test.sh: block in recv as a UDP client does, until the
  * console event that t_win32_break sends. */
 static int
@@ -4299,7 +4324,8 @@ wait_in_recv(void)
     char buf[4];
 
     udp_pair(p);
-    iperf_win32_catch_sigend(exit_on_signal);
+    iperf_win32_catch_sigend(exit_on_signal_with_ticks);
+    assert(SetConsoleCtrlHandler(note_event, TRUE));
     assert(iperf_win32_setsockopt(p[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
     fprintf(stderr, "waiting in recv\n");
     iperf_win32_recv(p[0], buf, sizeof(buf), 0);

@@ -30,7 +30,7 @@ main(int argc, char **argv)
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {0};
     HANDLE job;
     char command[4096] = "";
-    ULONGLONG start;
+    ULONGLONG start, before = 0;
     DWORD code;
     int i;
 
@@ -80,14 +80,22 @@ main(int argc, char **argv)
         ;
     if (WaitForSingleObject(pi.hProcess, atoi(argv[1])) == WAIT_OBJECT_0)
         fprintf(stderr, "t_win32_break: the program ended before the event\n");
-    else if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pi.dwProcessId))
-        fprintf(stderr, "t_win32_break: cannot send the event: error %lu\n", GetLastError());
+    else {
+        before = GetTickCount64();
+        if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pi.dwProcessId))
+            fprintf(stderr, "t_win32_break: cannot send the event: error %lu\n", GetLastError());
+    }
     start = GetTickCount64();
+    if (before == 0)
+        before = start;
     if (WaitForSingleObject(pi.hProcess, STOP_LIMIT_MS) != WAIT_OBJECT_0) {
         TerminateProcess(pi.hProcess, 99);
         code = 99;
     } else {
-        fprintf(stderr, "t_win32_break: stopped after %llu ms\n", GetTickCount64() - start);
+        /* The ticks are those of GetTickCount64() in any process, so a program
+         * that prints its own shows where a slow stop spent its time. */
+        fprintf(stderr, "t_win32_break: stopped after %llu ms (the event took %llu ms to send, was sent at tick %llu)\n",
+                GetTickCount64() - start, start - before, start);
         GetExitCodeProcess(pi.hProcess, &code);
     }
     /* The end as meant: what the program left running stays, so that a test

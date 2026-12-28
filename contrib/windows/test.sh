@@ -104,15 +104,24 @@ hung_state() {
         echo "only timeout is left, the program has ended"
         return
     fi
+    windows_state $pid
+}
+
+# windows_state WINPID: what Windows says that process is doing, and which
+# processes it has started: MSYS's ps does not list one that is still starting.
+windows_state() {
     # PowerShell may not start either if nothing does, so it has a limit too,
     # shorter than the backstop of limited.
-    { HUNG_PID=$pid timeout -k 5 40 env -u PSModulePath \
+    { HUNG_PID=$1 timeout -k 5 40 env -u PSModulePath \
         "$SYSTEMROOT/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -Command '
         $p = Get-Process -Id $env:HUNG_PID -ErrorAction Stop
         "process $($p.Id) $($p.ProcessName): $($p.TotalProcessorTime.TotalSeconds) s of CPU time"
         foreach ($t in $p.Threads) {
             $why = if ($t.ThreadState -eq "Wait") { $t.WaitReason }
             "thread $($t.Id): $($t.ThreadState) $why"
+        }
+        foreach ($c in Get-CimInstance Win32_Process -Filter "ParentProcessId = $($p.Id)" -ErrorAction SilentlyContinue) {
+            "started by it: $($c.ProcessId) $($c.Name) at $($c.CreationDate)"
         }
         "modules: $($p.Modules.ModuleName -join [char]32)"' 2>&1
         local code=$?
@@ -174,6 +183,16 @@ json_number() {
 received() {
     local n; n=$(value "${1:-sum_received}" bytes)
     [ "${n:-0}" -gt 0 ] || die "no bytes in ${1:-sum_received}"
+}
+
+# sums: what the last test moved each way by the client's JSON, for the message
+# of a failure. A sender that never ran and data lost on its way look the same
+# without it.
+sums() {
+    echo "sum_sent $(value sum_sent bytes) bytes in $(test_ms sum_sent) ms," \
+        "sum_received $(value sum_received bytes) in $(test_ms sum_received) ms;" \
+        "the other way: sent $(value sum_sent_bidir_reverse bytes)," \
+        "received $(value sum_received_bidir_reverse bytes)"
 }
 
 # test_ms [SECTION]: how long the test itself took, from the receiver's figures
@@ -585,7 +604,7 @@ case_limit_ends() {
             # and then it omits what this short test sent.
             bytes=$(value sum_received bytes)
             [[ $options = *-O* ]] || [ "${bytes:-0}" -gt 0 ] ||
-                die "'$options $interval': nothing was received"
+                die "'$options $interval': nothing was received ($(sums))"
             # The client's own side must have got to the amount; with --bidir
             # either direction ends the test. Not with -O, as above.
             case $options in
@@ -597,7 +616,7 @@ case_limit_ends() {
                 *) bytes=$(value sum_sent bytes) ;;
             esac
             [ "${bytes:-0}" -ge $amount ] ||
-                die "'$options $interval': ended after ${bytes:-0} of $amount bytes"
+                die "'$options $interval': ended after ${bytes:-0} of $amount bytes ($(sums))"
             for side in sum_sent sum_received; do
                 ms=$(test_ms $side)
                 [ "${ms:-9999}" -lt 900 ] || die "'$options $interval': $side took ${ms:-unknown} ms"
@@ -1541,6 +1560,9 @@ break_server_up() {
 # stopped_within MS FILE: how long the program took to stop, from $breaker's output
 stopped_within() {
     local ms; ms=$(sed -n 's/.*stopped after \([0-9]*\) ms.*/\1/p' "$2")
+    # Every stop is shown with the result of its case, also one in time: how near
+    # the limit a run came, and what the programs say about where the time went.
+    echo "limit $1 ms: $(grep -h -e 'stopped after' -e '^signal' "$2" | tr '\n' ' ')" >>"$dir/times"
     [ -n "$ms" ] && [ "$ms" -le "$1" ] ||
         die "took ${ms:-too many} ms to stop: $(tail -n 3 "$2" "$dir/log" 2>/dev/null)"
 }
@@ -2208,7 +2230,34 @@ case_file() {
     [ $code = 0 ] || die "client exit code $code: $(grep '"error"' "$dir/json")"
     server_exits_ok
     # Without -n, iperf3 stops at the end of the file.
-    cmp "$dir/sent" "$dir/got" || die "the files differ: sent $(stat -c %s "$dir/sent") bytes, got $(stat -c %s "$dir/got")"
+    cmp "$dir/sent" "$dir/got" ||
+        die "the files differ: sent $(stat -c %s "$dir/sent") bytes, got $(stat -c %s "$dir/got"); $(sums)"
+}
+
+# The same many times over, beside a test that keeps every processor busy: how
+# often the server's file lacks its end. It measures a race, so it is only run
+# by name. It sends files for as long as the busy test runs, which is well
+# within the limit of a case, and at most REPEAT of them (50).
+case_file_end() {
+    local i short=0 lacks= busy
+    { head -c 393216 /dev/urandom; printf 'the end of the file, 28 b\n\n\n'; } >"$dir/sent"
+    server_out=$dir/busy start_server
+    "$exe" -c 127.0.0.1 -p $port -P 4 --bidir -t 140 >/dev/null 2>&1 &
+    busy=$!
+    for ((i = 0; i < ${REPEAT:-50}; i++)); do
+        kill -0 $busy 2>/dev/null || break
+        rm -f "$dir/got"
+        start_server -1 -F "$dir/got"
+        client 40 -F "$dir/sent"
+        [ $code = 0 ] || die "file $i: client exit code $code: $(grep '"error"' "$dir/json")"
+        server_exits_ok
+        cmp -s "$dir/sent" "$dir/got" && continue
+        short=$((short + 1))
+        lacks+=" $(($(stat -c %s "$dir/sent") - $(stat -c %s "$dir/got")))"
+    done
+    [ $i -gt 0 ] || die "the test that keeps the processors busy ended before any file was sent"
+    [ $short = 0 ] || die "$short of $i files differ; bytes missing:$lacks"
+    echo "none of $i files differs" >"$dir/note"
 }
 
 # pidfile_kept RUNNING SECOND: while the server of the exe RUNNING listens, one of
@@ -2690,12 +2739,22 @@ stop_case() {
     echo "FAIL  $1: did not end within $case_limit s (shell $2); it had written: $said"
     for file in "$dir"/*; do
         [ -f "$file" ] && [ -s "$file" ] || continue
-        case ${file##*/} in why | stopped | note) continue ;; esac
+        case ${file##*/} in why | stopped | note | times | trace) continue ;; esac
         echo "      the end of ${file##*/}:"
         tail -c 2000 "$file" | tail -n 5 | cut -c 1-300 | sed 's/^/        /'
     done
+    echo "      its last steps, each with the time it began:"
+    last_steps 25
     echo "      the processes then:"
     ps -ef 2>&1 | sed 's/^/      /'
+    # A shell that waits in Windows for a program it is starting has no child
+    # that ps lists, and takes no signal.
+    echo "      the shell in Windows:"
+    if IFS= read -r file <"/proc/$2/winpid"; then
+        windows_state "$file" | sed 's/^/        /'
+    else
+        echo "        it has no Windows process any more"
+    fi 2>/dev/null
     # Its EXIT trap stops what it started; give that 10 s.
     kill "$2" 2>/dev/null
     for ((i = 0; i < 100; i++)); do
@@ -2705,12 +2764,23 @@ stop_case() {
     kill -9 "$2" 2>/dev/null
 }
 
+# last_steps COUNT: the end of the list of commands that the case has run
+last_steps() {
+    tail -c 20000 "$dir/trace" 2>/dev/null | tail -n $1 | cut -c 1-240 | sed 's/^/        /'
+}
+
 run() {
-    local pid code begun=$SECONDS
+    local pid code begun=$SECONDS from=${EPOCHREALTIME//[!0-9]/} took
     dir=$tmp/$1
     mkdir "$dir"
-    # Whatever a case leaves running, such as its server, stops with it.
-    ( trap 'kill $(jobs -p) 2>/dev/null' EXIT; "case_$1" ) >"$dir/why" 2>&1 &
+    # Whatever a case leaves running, such as its server, stops with it. Each
+    # command it runs goes to a file with the time: the end of that file says
+    # where a case that failed or never ended was, and how long each step took.
+    ( trap 'kill $(jobs -p) 2>/dev/null' EXIT
+      exec {BASH_XTRACEFD}>"$dir/trace"
+      PS4='+ $EPOCHREALTIME '
+      set -x
+      "case_$1" ) >"$dir/why" 2>&1 &
     pid=$!
     # Only builtins in this loop: it starts no program that could hang itself.
     while kill -0 $pid 2>/dev/null; do
@@ -2727,18 +2797,29 @@ run() {
     fi
     wait $pid
     code=$?
+    # How long the case took, in tenths of a second: with the time of the line
+    # in the log of a run, that says which cases ran beside it.
+    took=$(((${EPOCHREALTIME//[!0-9]/} - from) / 100000))
+    took="$((took / 10)).$((took % 10)) s"
     if [ -e "$dir/stopped" ]; then
         :       # stop_case has said so
     elif [ $code = 0 ]; then
-        echo "PASS  $1"
+        echo "PASS  $1  ($took)"
     elif [ $code = 77 ]; then
         echo "SKIP  $1: $(cat "$dir/why")"
     else
         echo "FAIL  $1: $(cat "$dir/why")"
+        echo "      after $took; its last steps, each with the time it began:"
+        last_steps 15
         touch "$tmp/failed"
     fi
+    [ ! -s "$dir/times" ] || sed 's/^/      /' "$dir/times"
     [ ! -s "$dir/note" ] || sed 's/^/      /' "$dir/note"
 }
+
+# What the run has to work with, to compare one run with another.
+echo "test.sh: $(nproc) processors, $(awk -F': *' '/^model name/ { print $2; exit }' /proc/cpuinfo)," \
+    "MSYS2 runtime $(uname -r)"
 
 for name in $together; do
     while [ "$(jobs -rp | wc -l)" -ge $jobs_at_once ]; do wait -n; done
