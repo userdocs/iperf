@@ -31,3 +31,8 @@ examples/Makefile
 examples/mic
 examples/mis
 .vscode/
+
+# Native Windows builds, and the cache of the gate scripts
+/build-windows/
+/dist/
+.superpowers/
