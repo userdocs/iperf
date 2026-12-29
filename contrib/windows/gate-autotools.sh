@@ -8,6 +8,8 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
+# Plain autotools takes the compiler of the shell, so this gate checks that one.
+unset IPERF3_ZIG
 . "$root/contrib/windows/gate-common.sh"
 tmp=$(mktemp -d)
 trap '[ $? = 0 ] || rm -f "${cache-}"; rm -rf "$tmp"' EXIT
@@ -33,7 +35,7 @@ make
 make install DESTDIR="$tmp/src/out"
 exe=$(find "$tmp/src/out" -name iperf3.exe)
 [ -x "$exe" ] || die "make install put no iperf3.exe under out/"
-cases="imports standalone properties"
+cases="imports machine standalone properties"
 # planted_dll writes false DLLs, which security software may object to, so run it
 # for this exe only on GitHub, as test.ps1 does by itself.
 if [ -n "${CI-}" ]; then cases+=" planted_dll"; else echo "SKIP  planted_dll: left out, it runs here only on GitHub"; fi
@@ -53,7 +55,7 @@ compiled=$(grep -E '\.(o|lo|la|exe)$|(^|/)\.(deps|libs)(/|$)' "$tmp/list") &&
 # Every tracked Windows file, so that nothing needs a second list.
 windows=$(git -C "$root" ls-files src/win32 contrib/windows)
 [ -n "$windows" ] || die "git lists no Windows files"
-for file in $windows contrib/windows/build.sh src/win32/win32_socket.c src/win32/include/sys/socket.h; do
+for file in $windows contrib/windows/build.sh contrib/windows/toolchain.sh src/win32/win32_socket.c src/win32/include/sys/socket.h; do
     grep -qxF "$file" "$tmp/list" || die "the archive lacks $file"
 done
 took "make dist"
@@ -69,7 +71,7 @@ configure_cache "$unpacked" autotools-archive
     cat "$unpacked/build-windows/src/test-suite.log" 2>/dev/null || true
     die "the archive does not build, or its unit tests fail"
 }
-"$unpacked/dist/windows-x86_64/iperf3.exe" --version
+"$unpacked/dist/windows-$tc_arch/iperf3.exe" --version
 loopback "$unpacked" standalone || die "the exe built from the archive fails"
 took "building from the archive"
 

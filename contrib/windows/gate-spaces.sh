@@ -3,11 +3,16 @@
 # has spaces and a non-ASCII letter, and checks that build.sh never deletes
 # anything it did not make, and configures again only when it has to.
 #
-# Run it in the MSYS2 UCRT64 shell. It builds from nothing, which takes some
-# minutes, and longer the first time.
+# Run it in the MSYS2 UCRT64 shell. It is for that shell only: it also checks
+# the CLANGARM64 row of toolchain.sh, with stand-ins, and the upgrade of each of
+# UCRT64's packages. It builds from nothing, which takes some minutes, and
+# longer the first time.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
+# This gate checks the compiler of the shell. Where it checks the choice of Zig,
+# it sets IPERF3_ZIG itself.
+unset IPERF3_ZIG
 . "$root/contrib/windows/gate-common.sh"
 tmp=$(mktemp -d)
 src="$tmp/with space ü/iperf"
@@ -48,14 +53,116 @@ licence_check() {
     env "PATH=$tmp/stub:$PATH" "IPERF3_LICENSE_ROOT=$licences" "$root/contrib/windows/build.sh" \
         --build-dir "$tmp/licence-build" --dist-dir "$tmp/licence-dist" "$@"
 }
-refused "pacman -S --needed mingw-w64-ucrt-x86_64-openssl" licence_check "$tmp/licences"
-refused "pacman -S --needed mingw-w64-ucrt-x86_64-crt" licence_check "$tmp/none" --no-openssl
+refused "pacman -S --needed $tc_prefix-openssl" licence_check "$tmp/licences"
+refused "pacman -S --needed $tc_prefix-crt" licence_check "$tmp/none" --no-openssl
 [ ! -e "$tmp/licence-build" ] || die "made a build folder before the licence check"
 # Without OpenSSL its licence is not needed, so the build goes on to configure.
 refused "configuring again" licence_check "$tmp/licences" --no-openssl
 
+# A shell that is not supported is refused, and the message names those that are.
+# So is one that names no shell, as outside MSYS2. MSYSTEM is empty for that, not
+# taken out: when a program is started without it, MSYS2's runtime puts it back
+# from the Windows environment of the program that starts it (build_env() in
+# winsup/cygwin/environ.cc), so "env -u MSYSTEM" changes nothing. Neither call
+# gets as far as making a build folder.
+refused "UCRT64 or CLANGARM64" env MSYSTEM=MINGW64 "$root/contrib/windows/build.sh" --build-dir "$tmp/unsupported"
+[ ! -e "$tmp/unsupported" ] || die "made a build folder in a shell that is not supported"
+refused "UCRT64 or CLANGARM64 shell (this one is 'not MSYS2')" \
+    env MSYSTEM= "$root/contrib/windows/build.sh" --build-dir "$tmp/unsupported"
+[ ! -e "$tmp/unsupported" ] || die "made a build folder in a shell that names no MSYS2 shell"
+# --help works there too.
+out=$(env MSYSTEM=MINGW64 "$root/contrib/windows/build.sh" --help 2>&1) ||
+    die "--help fails in a shell that is not supported: $out"
+[[ $out == *"Usage: contrib/windows/build.sh"* ]] || die "--help in a shell that is not supported says: $out"
+# The ARM64 row of the table, with stand-ins: its compiler, its packages, its
+# licences. /usr/bin has the autotools but not the compiler. The stand-in for the
+# compiler only has to be found; the one for the licence root has no compiler-rt.
+printf '#!/bin/sh\nexit 1\n' >"$tmp/stub/aarch64-w64-mingw32-clang"
+chmod +x "$tmp/stub/aarch64-w64-mingw32-clang"
+mkdir -p "$tmp/arm-licences/crt" "$tmp/arm-licences/winpthreads" "$tmp/arm-licences/openssl"
+refused "aarch64-w64-mingw32-clang" env MSYSTEM=CLANGARM64 PATH=/usr/bin "$root/contrib/windows/build.sh"
+refused "mingw-w64-clang-aarch64-{clang,pkgconf,openssl}" env MSYSTEM=CLANGARM64 PATH=/usr/bin "$root/contrib/windows/build.sh"
+arm_licence_check() { MSYSTEM=CLANGARM64 licence_check "$@"; }
+refused "pacman -S --needed mingw-w64-clang-aarch64-compiler-rt" arm_licence_check "$tmp/arm-licences"
+mkdir "$tmp/arm-licences/compiler-rt"
+# With every licence the build goes on to configure, in the folder made above.
+refused "configuring again" arm_licence_check "$tmp/arm-licences"
+# The same shell with Zig as its compiler, which IPERF3_ZIG selects, with
+# stand-ins: a zig that only has to be found, and Zig's folder without its
+# licences. The result has a folder of its own, OpenSSL is MSYS2's, and the
+# compiler is then no package of MSYS2 but LLVM's tools still are.
+mkdir "$tmp/zig"
+printf '#!/bin/sh\necho 0.0.0\n' >"$tmp/zig/zig.exe"
+chmod +x "$tmp/zig/zig.exe"
+out=$(env "IPERF3_ZIG=$tmp/zig/zig.exe" "$root/contrib/windows/build.sh" --help 2>&1) ||
+    die "--help fails with IPERF3_ZIG: $out"
+[[ $out == *"dist/windows-$tc_arch-zig/"* ]] || die "--help with IPERF3_ZIG names another folder: $out"
+# LLVM's tools split what Zig links, also where the shell has binutils, as here.
+[ "$(IPERF3_ZIG=$tmp/zig/zig.exe; windows_toolchain; echo "$tc_objcopy $tc_strip $tc_nm")" = \
+    "llvm-objcopy llvm-strip llvm-nm" ] || die "with IPERF3_ZIG the tools are not LLVM's"
+# Of MSYS2's packages only OpenSSL gives code to the exe, so its upgrade must
+# configure again, as is checked below for each package of UCRT64's list.
+[ "$(IPERF3_ZIG=$tmp/zig/zig.exe; windows_toolchain; echo "${tc_versioned[*]}")" = openssl ] ||
+    die "with IPERF3_ZIG an upgrade of OpenSSL would not configure again"
+mkdir "$tmp/zig-tools"
+for tool in llvm-objcopy llvm-strip; do
+    printf '#!/bin/sh\nexit 1\n' >"$tmp/zig-tools/$tool"
+    chmod +x "$tmp/zig-tools/$tool"
+done
+zig_check() { PATH=$tmp/zig-tools:$PATH IPERF3_ZIG=$tmp/zig/zig.exe licence_check "$tmp/licences" "$@"; }
+refused "IPERF3_ZIG must be the full path of zig.exe" \
+    env "IPERF3_ZIG=$tmp/zig/none.exe" "$root/contrib/windows/build.sh" --no-openssl
+refused "IPERF3_ZIG must be the full path of zig.exe" \
+    env IPERF3_ZIG=zig "$root/contrib/windows/build.sh" --no-openssl
+refused "pacman -S --needed $tc_prefix-openssl" zig_check
+# A folder with only a stand-in for dirname, which build.sh needs to get that
+# far, has none of the tools. The compiler is not among the missing: it is the
+# script beside toolchain.sh.
+mkdir "$tmp/zig-bare"
+printf '#!/bin/sh\nexec /usr/bin/dirname "$@"\n' >"$tmp/zig-bare/dirname"
+chmod +x "$tmp/zig-bare/dirname"
+zig_bare() { env "IPERF3_ZIG=$tmp/zig/zig.exe" "PATH=$tmp/zig-bare" "$root/contrib/windows/build.sh" --no-openssl; }
+refused "$tc_prefix-{llvm-tools,crt,winpthreads,openssl}" zig_bare
+refused "llvm-objcopy" zig_bare
+out=$(zig_bare 2>&1) || true
+[[ $out != *iperf3-zig-cc* ]] || die "the script that calls zig cc is not found: $out"
+refused "no licence file $tmp/zig/LICENSE" zig_check --no-openssl
+echo stand-in >"$tmp/zig/LICENSE"
+refused "no licence file $tmp/zig/lib/libc/mingw/COPYING" zig_check --no-openssl
+mkdir -p "$tmp/zig/lib/libc/mingw"
+echo stand-in >"$tmp/zig/lib/libc/mingw/COPYING"
+# With them the build goes on to configure, in the folder made above.
+refused "configuring again" zig_check --no-openssl
+[ ! -e "$tmp/licence-build/openssl" ] || die "with --no-openssl the build folder has OpenSSL"
+# With OpenSSL configure gets it from the build folder, which has nothing else
+# of the shell's include and lib folders: the C library there is not Zig's.
+mkdir -p "$tmp/zig-licences"/{crt,winpthreads,openssl}
+zig_openssl() { PATH=$tmp/zig-tools:$PATH IPERF3_ZIG=$tmp/zig/zig.exe licence_check "$tmp/zig-licences"; }
+refused "configuring again" zig_openssl
+[ -f "$tmp/licence-build/openssl/include/openssl/ssl.h" ] || die "the build folder has no header of OpenSSL"
+others=$(cd "$tmp/licence-build/openssl" && find . -type f ! -path './include/openssl/*' | sort | tr '\n' ' ')
+[ "$others" = "./lib/libcrypto.a ./lib/libssl.a " ] || die "beside OpenSSL's headers there is: $others"
+# That folder is the one configure is told, and if configure fails, the message
+# names the way out. This autoreconf makes a configure that says what it was given.
+mkdir "$tmp/zig-configure"
+cat >"$tmp/zig-configure/autoreconf" <<'END'
+#!/bin/sh
+printf '#!/bin/sh\necho "given: $*"\nexit 1\n' >configure
+chmod +x configure
+END
+chmod +x "$tmp/zig-configure/autoreconf"
+zig_configure() {
+    env "PATH=$tmp/zig-configure:$tmp/zig-tools:$PATH" "IPERF3_ZIG=$tmp/zig/zig.exe" \
+        "IPERF3_LICENSE_ROOT=$tmp/zig-licences" "$root/contrib/windows/build.sh" \
+        --build-dir "$tmp/licence-build" --dist-dir "$tmp/licence-dist"
+}
+refused "--with-openssl=$tmp/licence-build/openssl" zig_configure
+refused "--no-openssl builds without it" zig_configure
+# test.ps1 asks a result of Zig for Zig's licences, which no other result has.
+# This is checked below, where there is an exe.
+
 mkdir -p "$src"
-tar -C "$root" --exclude=./.git --exclude=./build-windows --exclude=./dist \
+tar -C "$root" --exclude=./.git --exclude=./build-windows --exclude=./build-windows-zig --exclude=./dist \
     --exclude=./.worktrees --exclude=./.gate-cache --exclude=./.claude/worktrees \
     -cf - . | tar -xf - -C "$src"
 # What a folder that was built in before can hold. None of it may be copied: a
@@ -105,21 +212,38 @@ cp "$tmp/build.sh" "$src/contrib/windows/build.sh"
 configure_cache "$root" spaces
 "$src/contrib/windows/build.sh" --check
 
-exe=$src/dist/windows-x86_64/iperf3.exe
+exe=$src/dist/windows-$tc_arch/iperf3.exe
 [ -x "$exe" ] || die "no exe in the copied folder: $exe"
 "$exe" --version
 [ -f "$build/.iperf3-build" ] || die "no marker in $build"
 [ ! -e "$build/build-windows" ] && [ ! -e "$build/dist" ] || die "build-windows or dist was copied"
 
+# env_loopback NAME=VALUE [argument ...]: loopback with that variable
+env_loopback() { (export "$1"; shift; loopback "$src" "$@"); }
 # The tests run from such a folder too. The helper for Ctrl+C is under /tmp.
 loopback "$src" -Breaker "$(cygpath -w "$build/src/t_win32_break.exe")" break_recv
+
+# The case machine fails for an exe of another processor.
+win_exe=$(cygpath -w "$exe")
+refused "the exe is for machine 8664, not aa64" env_loopback processor=aarch64 "$win_exe" machine
+# The case standalone fails for a result that lacks a licence folder, and names
+# the licence.
+cp -r "$src/dist/windows-$tc_arch" "$tmp/no-licence"
+rm -r "$tmp/no-licence/licenses/winpthreads"
+refused "no winpthreads licence" loopback "$src" "$(cygpath -w "$tmp/no-licence/iperf3.exe")" standalone
+# So it does for the licence that only a result for ARM64 needs, which no result
+# of this shell has. The case does not look at the processor of
+# the exe.
+refused "no compiler-rt licence" env_loopback processor=aarch64 "$win_exe" standalone
+# And for Zig's own, which a result built with Zig has.
+refused "no zig licence" env_loopback "IPERF3_ZIG=$(cygpath -m "$tmp/zig/zig.exe")" "$win_exe" standalone
 
 # With the stand-in for autoreconf, the checks below take seconds.
 stubbed=(env "PATH=$tmp/stub:$PATH" "$src/contrib/windows/build.sh")
 
 # Nothing changed, so nothing is configured. Another program's licence in the
 # same folder stays.
-licenses=$src/dist/windows-x86_64/licenses
+licenses=$src/dist/windows-$tc_arch/licenses
 echo keep >"$licenses/other.txt"
 out=$("${stubbed[@]}" 2>&1) || die "the second build failed: $out"
 [[ $out != *"configuring again"* ]] || die "configured again although nothing changed"
@@ -158,9 +282,9 @@ printf '#!/bin/sh\ntouch "$PACMAN_RAN"\n' >"$tmp/pacman/pacman"
 chmod +x "$tmp/pacman/pacman"
 upgraded() {
     local record records=()
-    for record in /var/lib/pacman/local/mingw-w64-ucrt-x86_64-*; do
+    for record in /var/lib/pacman/local/$tc_prefix-*; do
         record=${record##*/}
-        [[ ! $record =~ ^mingw-w64-ucrt-x86_64-$1-[^-]+-[^-]+$ ]] || record=mingw-w64-ucrt-x86_64-$1-999-1
+        [[ ! $record =~ ^$tc_prefix-$1-[^-]+-[^-]+$ ]] || record=$tc_prefix-$1-999-1
         records+=("$tmp/packages/$record")
     done
     # A second argument is the record of one more package.
@@ -175,9 +299,9 @@ out=$(upgraded none 2>&1) && status=0 || status=$?
 [ $status = 0 ] || die "the build with the stand-in for pacman's records failed: $out"
 [[ $out != *"configuring again"* ]] || die "the stand-in for pacman's records configures again by itself"
 # Only a package of exactly that name counts, not one whose name starts like it.
-out=$(upgraded none mingw-w64-ucrt-x86_64-gcc-libs-999-1 2>&1) || die "the build with one more package failed: $out"
-[[ $out != *"configuring again"* ]] || die "a package whose name only starts like that of gcc configures again"
-for package in gcc openssl crt headers winpthreads binutils; do
+out=$(upgraded none "$tc_prefix-$tc_compiler_package-libs-999-1" 2>&1) || die "the build with one more package failed: $out"
+[[ $out != *"configuring again"* ]] || die "a package whose name only starts like that of the compiler configures again"
+for package in "${tc_versioned[@]}"; do
     refused "configuring again" upgraded $package
     cp "$tmp/setup" "$build/.setup"
 done
@@ -287,6 +411,15 @@ refused "was not made by build.sh" "$src/contrib/windows/build.sh" --dist-dir "$
 
 # /usr/bin has the autotools but not the compiler.
 refused "pacman -S --needed" env PATH=/usr/bin "$src/contrib/windows/build.sh"
-refused "x86_64-w64-mingw32-gcc" env PATH=/usr/bin "$src/contrib/windows/build.sh"
+refused "$tc_cc" env PATH=/usr/bin "$src/contrib/windows/build.sh"
+# The tools that split the symbols off at the end are looked for with the others,
+# not after minutes of building. /usr/bin has them where MSYS2's own binutils is
+# installed, so this folder has only a stand-in for dirname, which build.sh needs
+# to get that far.
+mkdir "$tmp/bare"
+printf '#!/bin/sh\nexec /usr/bin/dirname "$@"\n' >"$tmp/bare/dirname"
+chmod +x "$tmp/bare/dirname"
+refused "objcopy" env "PATH=$tmp/bare" "$src/contrib/windows/build.sh"
+refused "strip" env "PATH=$tmp/bare" "$src/contrib/windows/build.sh"
 
 echo "PASS  spaces"

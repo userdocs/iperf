@@ -31,9 +31,38 @@ $copy = Join-Path $tmp "with space $([char]0xFC)"
 New-Item -ItemType Directory -Force $copy | Out-Null
 Copy-Item (Join-Path $PSScriptRoot '*') $copy
 $script:failed = 0
+# The 32-bit Windows PowerShell is emulated on ARM64 Windows too, and its
+# environment names another processor than that of Windows.
+$emulated = Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
 
-function Test-Call($Name, $Shell, $Arguments, $Code, $Wanted) {
-    $out = (& $Shell -NoProfile -ExecutionPolicy Bypass @Arguments 2>&1 | Out-String)
+# The PSModulePath that each Windows PowerShell is started with: its own folder
+# of modules first, then the one for all users. PowerShell 7 would hand down
+# its own value without the folders of PowerShell 7 (about_PSModulePath), and
+# on GitHub's ARM64 runner that value starts with the folder of the Azure
+# modules. Measured there, in run 52409509363: a script that only calls .NET
+# ended in 0.4 s, but the first cmdlet, which is Test-Path in build.ps1, took
+# 22 to 30 s, and 73 s in the 32-bit Windows PowerShell; with these values it
+# took 0.1 s and 0.5 s. That made this gate take 427 to 497 s of its 600 s.
+# build.ps1 uses only cmdlets of Windows PowerShell's own modules, so the
+# order of the folders decides how long they are looked for, and not what
+# build.ps1 does. The call 'help' still gets the value as PowerShell 7 hands
+# it down (-Inherited), which costs those 22 s once on that runner.
+$modules = @{
+    'powershell' = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
+    $emulated = "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\Modules;${env:ProgramFiles(x86)}\WindowsPowerShell\Modules"
+}
+
+function Test-Call($Name, $Shell, $Arguments, $Code, $Wanted, [switch]$Inherited) {
+    $saved = $env:PSModulePath
+    if (-not $Inherited -and $modules.ContainsKey($Shell)) { $env:PSModulePath = $modules[$Shell] }
+    try {
+        # Nothing but the call while the variable is changed: a cmdlet that
+        # this PowerShell has not used yet would be looked for in those folders.
+        $lines = & $Shell -NoProfile -ExecutionPolicy Bypass @Arguments 2>&1
+    } finally {
+        $env:PSModulePath = $saved
+    }
+    $out = ($lines | Out-String)
     if ($LASTEXITCODE -eq $Code -and $out.Contains($Wanted)) { Write-Host "ok    $Shell $Name"; return }
     Write-Host "FAIL  $Shell ${Name}: exit $LASTEXITCODE (expected $Code), expected '$Wanted' in:"
     Write-Host $out
@@ -41,10 +70,14 @@ function Test-Call($Name, $Shell, $Arguments, $Code, $Wanted) {
 }
 
 try {
+    # build.ps1 builds in the shell for the processor of Windows, and the help of
+    # build.sh names that shell's folder. GitHub names the runner's processor.
+    $processor = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
     foreach ($shell in 'powershell', 'pwsh') {
         $bare = @('-File', $script)
         $file = $bare + $msys2
-        Test-Call 'help' $shell ($file + '--help') 0 'Usage: contrib/windows/build.sh'
+        Test-Call 'help' $shell ($file + '--help') 0 'Usage: contrib/windows/build.sh' -Inherited
+        Test-Call 'shell for this processor' $shell ($file + '--help') 0 "dist/windows-$processor/"
         Test-Call 'unknown option' $shell ($file + '--wrong') 2 'Usage:'
         Test-Call 'missing MSYS2' $shell ($bare + '-Msys2Root', 'C:\none') 1 'C:\none'
         Test-Call 'missing MSYS2, spaces' $shell ($bare + '-Msys2Root', 'C:\no such') 1 'C:\no such'
@@ -72,6 +105,14 @@ try {
         $target = $file + '--build-dir', $mine, '--target', 'x'
         Test-Call 'target with check' $shell ($target + '--check') 2 '--target does not go with'
         Test-Call 'target with dist folder' $shell ($target + '--dist-dir', $own) 2 '--target does not go with'
+    }
+    if (Test-Path -PathType Leaf $emulated) {
+        Test-Call 'shell for this processor, 32-bit' $emulated (@('-File', $script) + $msys2 + '--help') 0 "dist/windows-$processor/"
+    } else {
+        # Without it the call would end the gate here, and the checks below
+        # would not run.
+        Write-Host "FAIL  $emulated shell for this processor, 32-bit: there is no such file"
+        $script:failed++
     }
     # build.sh configures again, and the gates start a new cache, when what
     # configure_inputs hashes changes. Any edit of a src/win32 header counts.

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Zig's linker as one word. configure stops if it finds no linker, and asks
+# this one what it is; it links nothing with it, the compiler does that.
+# toolchain.sh sets the variable.
+exec "$IPERF3_ZIG" ld.lld "$@"

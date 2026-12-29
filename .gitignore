@@ -34,5 +34,6 @@ examples/mis
 
 # Native Windows builds, and the cache of the gate scripts
 /build-windows/
+/build-windows-zig/
 /dist/
 /.gate-cache/

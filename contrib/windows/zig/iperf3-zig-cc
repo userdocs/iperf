@@ -1,0 +1,26 @@
+#!/bin/sh
+# zig cc as a compiler of one word, which build.sh and configure take
+# a compiler to be. toolchain.sh puts this folder on PATH and sets both
+# variables. What zig does by itself is in its src/main.zig, src/Compilation.zig
+# and src/link/Lld.zig, as of Zig 0.17.1.
+#   -target    the processor of the MSYS2 shell and the MinGW-w64 runtime that
+#              Zig brings
+#   -gdwarf32  zig writes CodeView for Windows unless told; build.sh splits
+#              DWARF off the exe and test.ps1 reads it
+#   -UNDEBUG   zig defines NDEBUG where it optimises, and then assert() would
+#              check nothing in the unit tests; zig puts this after its own
+#   -fno-sanitize=undefined
+#              zig checks for undefined behaviour where it does not optimise,
+#              as with --debug; the other compilers do not
+#   -U_WIN32_WINNT
+#              zig defines it as 0x0a00 and configure as 0x0A00, the same
+#              number in other letters, which warns for every file; with
+#              this between the two, configure's is the only one
+# zig has its linker write the symbols for a .pdb file and no symbol table,
+# which nm and so test.ps1 read. The linker, LLD, takes further options from
+# _LINK_, and with this one it writes the table and keeps the DWARF, as it does
+# for the other compilers of MinGW-w64 (run 53039574115 on GitHub shows main
+# missing without it and found with it).
+export _LINK_="-debug:dwarf${_LINK_:+ $_LINK_}"
+exec "$IPERF3_ZIG" cc -target "$IPERF3_ZIG_TARGET" -gdwarf32 -UNDEBUG -fno-sanitize=undefined \
+    -U_WIN32_WINNT "$@"

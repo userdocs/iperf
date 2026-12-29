@@ -88,6 +88,43 @@ one, files that the newer version no longer has stay in the build.
 If Git changed the line endings when you cloned, the scripts fail with errors
 about `\r`. Clone again with `git clone -c core.autocrlf=input`.
 
+### Build with Zig
+
+[Zig](https://ziglang.org/download/) can take the place of gcc: `zig cc` compiles
+and links, with the MinGW-w64 runtime and the thread library that Zig brings.
+GitHub builds and tests this with Zig 0.17.1, for x86_64 and for ARM64, with and
+without OpenSSL. Zig has no OpenSSL, so its static libraries come from MSYS2,
+compiled by gcc for x86_64 and by clang for ARM64; all else in the exe is compiled
+by Zig.
+
+Unpack Zig's zip for your processor. MSYS2 still gives the shell, the autotools and
+the tools that look at the exe, but needs no compiler:
+
+```bash
+pacman -S --needed git make autoconf automake libtool \
+    mingw-w64-ucrt-x86_64-{llvm-tools,crt,winpthreads,openssl}
+export IPERF3_ZIG=C:/zig-x86_64-windows-0.17.1/zig.exe    # the full path
+contrib/windows/build.sh --check
+```
+
+Then in PowerShell 7:
+
+```powershell
+$env:IPERF3_ZIG = 'C:/zig-x86_64-windows-0.17.1/zig.exe'
+pwsh -ExecutionPolicy Bypass -File contrib\windows\test.ps1
+```
+
+On ARM64, use the **MSYS2 CLANGARM64** shell, the packages
+`mingw-w64-clang-aarch64-{llvm-tools,crt,winpthreads,openssl}` and Zig's
+`aarch64` zip.
+
+The result is `dist/windows-x86_64-zig/iperf3.exe` (`windows-aarch64-zig` on
+ARM64), built in `build-windows-zig/`, so it can be beside one of gcc. Its
+`licenses` folder also has Zig's own. The packages `crt` and `winpthreads` are there
+for their licence texts only, which Zig's zip lacks. Another version of Zig
+or of OpenSSL configures again. The scripts in `contrib/windows/zig` say which options they give
+`zig`, and why.
+
 ## Test against Linux
 
 `interop.sh` runs TCP, UDP and login tests between the exe and a Linux iperf3, in

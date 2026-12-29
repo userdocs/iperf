@@ -1,0 +1,3 @@
+#!/bin/sh
+# zig ranlib as one word, for libtool. toolchain.sh sets the variable.
+exec "$IPERF3_ZIG" ranlib "$@"

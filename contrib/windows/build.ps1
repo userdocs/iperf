@@ -1,6 +1,6 @@
 # Builds iperf3 from PowerShell: runs contrib\windows\build.sh in the MSYS2
-# UCRT64 shell and returns its exit code. Works with Windows PowerShell 5.1
-# and later.
+# shell for the processor of Windows, CLANGARM64 on ARM64 and UCRT64 otherwise,
+# and returns its exit code. Works with Windows PowerShell 5.1 and later.
 #
 #   build.ps1 [-Msys2Root DIR] [options of build.sh]
 #
@@ -43,9 +43,14 @@ $line = (@('-l', $script) + $options | ForEach-Object { ConvertTo-Argument $_ })
 # PowerShell 7.3 and later would quote that line again.
 $PSNativeCommandArgumentPassing = 'Legacy'
 
+# The shell for the processor of Windows. Not $env:PROCESSOR_ARCHITECTURE, which
+# is that of this PowerShell: one for x86_64 says AMD64 on ARM64 Windows too.
+$processor = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+$msystem = if ($processor -eq 'ARM64') { 'CLANGARM64' } else { 'UCRT64' }
+
 $saved = $env:MSYSTEM, $env:CHERE_INVOKING, $env:IPERF3_BUILD_ARGUMENTS
 try {
-    $env:MSYSTEM = 'UCRT64'
+    $env:MSYSTEM = $msystem
     # Stay in the current folder, so that relative folders mean what they say.
     $env:CHERE_INVOKING = '1'
     $env:IPERF3_BUILD_ARGUMENTS = $line

@@ -1,0 +1,35 @@
+#!/bin/bash
+# What src/Makefile.am asks of windres, done by zig rc: it compiles a .rc file
+# to an object file. zig rc takes the options of Microsoft's rc.exe, so this
+# turns the ones the Makefile uses into those: -I DIR, -D NAME[=VALUE] and
+# -o FILE, each with or without a space before its value. zig rc takes - for
+# the / of rc.exe; a / would be a path to MSYS2, which rewrites paths in the
+# arguments of a Windows program. toolchain.sh sets both variables.
+set -euo pipefail
+
+fail() { echo "iperf3-zig-windres: $*" >&2; exit 2; }
+
+options=() input= output=
+while [ $# -gt 0 ]; do
+    case $1 in
+        -I|-D|-o)
+            [ $# -gt 1 ] || fail "$1 needs a value"
+            set -- "$1$2" "${@:3}"
+            continue ;;
+        -I*) options+=(-i "${1#-I}") ;;
+        -D*) options+=(-d "${1#-D}") ;;
+        -o*) output=${1#-o} ;;
+        -*) fail "unknown option: $1" ;;
+        *)
+            [ -z "$input" ] || fail "more than one .rc file: $input and $1"
+            input=$1 ;;
+    esac
+    shift
+done
+[ -n "$input" ] || fail "no .rc file"
+[ -n "$output" ] || fail "no -o FILE"
+
+# -x: no folders from the INCLUDE variable; the headers are Zig's MinGW-w64
+# ones (auto-includes gnu). The object is for the processor of the target.
+exec "$IPERF3_ZIG" rc -x -:auto-includes gnu -:target "${IPERF3_ZIG_TARGET%%-*}" \
+    -:output-format coff "${options[@]}" -- "$input" "$output"
