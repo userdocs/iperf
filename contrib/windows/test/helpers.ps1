@@ -111,10 +111,13 @@ function Invoke-Program([int]$Limit, [string]$File, [string[]]$Arguments, [strin
 
 # ------------------------------------------- what the exe was built with and from
 
-# A program of MSYS2's UCRT64 folder, such as nm. These are programs of Windows, which
-# need no shell of MSYS2.
+# A program of MSYS2's folder for this processor, such as nm. These are programs of
+# Windows, which need no shell of MSYS2. What Zig's linker, LLVM's, makes is for
+# LLVM's own tools.
 function Get-Tool([string]$Name) {
-    if ([IO.File]::Exists("$toolFolder\$Name.exe")) { return "$toolFolder\$Name.exe" }
+    foreach ($file in $env:IPERF3_ZIG ? "llvm-$Name" : @($Name, "llvm-$Name")) {
+        if ([IO.File]::Exists("$toolFolder\$file.exe")) { return "$toolFolder\$file.exe" }
+    }
     Skip "no $Name in $toolFolder; name the folder of MSYS2 with -Msys2Root"
 }
 

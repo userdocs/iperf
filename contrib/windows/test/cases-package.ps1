@@ -9,6 +9,12 @@ function case_imports {
     if ($extra) { Fail "needs $extra" }
 }
 
+# The exe is for the processor asked for: an ARM64 computer also runs an x86_64 exe.
+function case_machine {
+    $found = [Iperf3Test.PeFile]::new($exe).Machine
+    if ($found -ne $machine) { Fail "the exe is for machine $found, not $machine" }
+}
+
 function case_standalone {
     Copy-Item -LiteralPath $exe "$dir\copy.exe"
     $start = [Diagnostics.ProcessStartInfo]::new("$dir\copy.exe", '--version')
@@ -34,6 +40,10 @@ function case_standalone {
     # is in the exe with authentication.
     foreach ($name in $licencesNeeded + ($said.Contains('authentication') ? @('openssl') : @())) {
         if (!(Get-ChildItem -LiteralPath "$licences\$name" -ErrorAction Ignore)) { Fail "no $name licence in $licences" }
+    }
+    # And Zig's own, for what Zig puts into an exe that it builds.
+    foreach ($name in $zigLicences) {
+        if (![IO.File]::Exists("$licences\zig\$name")) { Fail "no zig licence $name in $licences" }
     }
 }
 
@@ -145,6 +155,22 @@ function case_no_local_paths {
     if ($sections -cmatch 'debug_info') { Fail "the exe still has its symbols: $sections" }
     $line = Get-ToolOutput addr2line @('-e', $symbols, "0x$(Get-Address main)")
     if ("$line" -cnotmatch 'main\.c:\d+') { Fail "no source line: $line" }
+}
+
+# On ARM64 build.sh keeps the frame pointers, and then the exe's own functions do keep
+# them: each of these two points x29 at its frame in its first instructions. Without the
+# flag clang's code for ARM64 leaves x29 alone: an exe built that way failed this case in
+# run 52409509363 on GitHub. The names are in iperf3.exe.debug, and the code is in the exe.
+function case_frame_pointers {
+    if ($Processor -ne 'aarch64') { Skip 'only for ARM64' }
+    foreach ($name in 'main', 'iperf_new_test') {
+        $address = [Convert]::ToUInt64((Get-Address $name), 16)
+        # Its first 16 instructions, of 4 bytes each
+        $code = (Get-ToolOutput objdump @('-d', "--start-address=0x$($address.ToString('x'))",
+                "--stop-address=0x$(($address + 64).ToString('x'))", $exe)) -cmatch '^\s*[0-9a-f]+:'
+        if (!$code) { Fail "objdump shows no code at 0x$($address.ToString('x')), where $name is" }
+        if (!($code -cmatch '(mov|add)\s+x29, sp')) { Fail "$name keeps no frame pointer; it starts with: $code" }
+    }
 }
 
 # ------------------------------------------------- false DLLs beside the exe
@@ -296,6 +322,9 @@ function Start-Compiler([string[]]$Arguments, [string]$Output) {
     $env:TMPDIR = '.'
     Push-Location -LiteralPath $dir
     try {
+        if ($env:IPERF3_ZIG) {
+            $Arguments = @('cc', '-target', "$Processor-windows-gnu", '-gdwarf32', '-fno-sanitize=undefined') + $Arguments
+        }
         Start-Program $compiler $Arguments $Output
     }
     finally {
@@ -336,10 +365,14 @@ function case_planted_dll {
     Copy-Item "$PSScriptRoot\planted.c", "$PSScriptRoot\control.c", "$PSScriptRoot\outsider.c" $dir
     # That these DLLs do get loaded by a program that does nothing against it, and that
     # such a load counts, also with a module from elsewhere between the program and the
-    # loader, is shown with control.exe.
+    # loader, is shown with control.exe. It stands for iperf3.exe, so it gets the flags
+    # that build.sh adds. outsider.dll gets none of them: code from elsewhere may keep no
+    # frame pointers, and the stack that the false DLL writes must show the program behind
+    # such code too.
+    $flags = $Processor -eq 'aarch64' ? @('-fno-omit-frame-pointer') : @()
     $builds = @(
         (Start-Compiler @('-shared', '-o', 'planted.dll', 'planted.c', 'planted.def') "$dir\build-planted"),
-        (Start-Compiler @('-o', 'planted/control.exe', 'control.c') "$dir\build-control"),
+        (Start-Compiler ($flags + @('-o', 'planted/control.exe', 'control.c')) "$dir\build-control"),
         (Start-Compiler @('-shared', '-o', 'outsider.dll', 'outsider.c') "$dir\build-outsider"))
 
     $modules = @(Get-LoadedDlls $serverLogin $clientLogin)

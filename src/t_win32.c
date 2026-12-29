@@ -1391,7 +1391,12 @@ test_system_names(void)
     assert(strcmp(u.sysname, "Windows") == 0);
     assert(strncmp(u.release, "10.0.", 5) == 0);
     assert(u.nodename[0] != '\0');
+    /* The computer's processor. The tests run where the exe is native. */
+#ifdef __aarch64__
+    assert(strcmp(u.machine, "aarch64") == 0);
+#else
     assert(strcmp(u.machine, "x86_64") == 0);
+#endif
     assert(strcmp(strsignal(SIGINT), "Interrupt") == 0);
     assert(strcmp(strsignal(SIGTERM), "Terminated") == 0);
 }

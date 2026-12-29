@@ -5,12 +5,16 @@
 #   test.ps1 [options] [path-to-exe] [case ...]
 #
 #   -Msys2Root DIR    where MSYS2 is (default C:\msys64), for those tools
+#   -Processor NAME   x86_64 or aarch64: what the exe is for (default: this computer's)
 #   -OldClient EXE    another iperf3 as the client of the cases with several UDP streams, to
 #                     show that older clients work with this server
 #   -Breaker EXE      the helper for Ctrl+C, after build.sh --build-dir DIR:
 #                     DIR\src\t_win32_break.exe
 #   -CaseLimit N      stop a case that has not ended after N seconds, as failed (180)
 #   -NoSkips          a case that is skipped fails, unless the exe lacks OpenSSL
+#
+# With IPERF3_ZIG set, as for build.sh, the exe and the helper are those of the build with
+# Zig, which is also the compiler of the case that needs one.
 #
 # Without case names every case runs, but planted_dll only where CI is set. Every case
 # starts its own server and prints PASS, FAIL or SKIP. The exit code is 1 if any case
@@ -22,6 +26,8 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$Msys2Root = 'C:\msys64',
+    [ValidateSet('x86_64', 'aarch64')][string]$Processor =
+        ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64' ? 'aarch64' : 'x86_64'),
     [string]$OldClient,
     [string]$Breaker,
     [int]$CaseLimit = 180,
@@ -87,7 +93,10 @@ function Stop-Usage([string]$Why) {
     exit 1
 }
 
-$defaultExe = "$root\dist\windows-x86_64\iperf3.exe"
+$zig = [bool]$env:IPERF3_ZIG
+$suffix = $zig ? '-zig' : ''
+$arm = $Processor -eq 'aarch64'
+$defaultExe = "$root\dist\windows-$Processor$suffix\iperf3.exe"
 $exe = $defaultExe
 $Names = @($Names | Where-Object { $_ })
 if ($Names -and $Names[0] -like '*.exe') {
@@ -99,17 +108,22 @@ $OldClient = $OldClient ? (Get-CallersPath $OldClient) : $exe
 if (![IO.File]::Exists($OldClient)) { Stop-Usage "-OldClient $OldClient not found" }
 # build.sh puts the helper in its build folder. For a source whose path make cannot work
 # with, that is under MSYS2's /tmp, and -Breaker must name it.
-$Breaker = $Breaker ? (Get-CallersPath $Breaker) : "$root\build-windows\src\t_win32_break.exe"
-$toolFolder = "$(Get-CallersPath $Msys2Root)\ucrt64\bin"
+$Breaker = $Breaker ? (Get-CallersPath $Breaker) : "$root\build-windows$suffix\src\t_win32_break.exe"
+$toolFolder = "$(Get-CallersPath $Msys2Root)\$($arm ? 'clangarm64' : 'ucrt64')\bin"
+# As in toolchain.sh: the compiler, and the licences of what it puts into every exe.
+$compiler = $zig ? $env:IPERF3_ZIG.Replace('/', '\') :
+    "$toolFolder\$($arm ? 'aarch64-w64-mingw32-clang' : 'x86_64-w64-mingw32-gcc').exe"
 $settings = @{
     exe            = $exe
     defaultExe     = $defaultExe
     oldClient      = $OldClient
     breaker        = $Breaker
+    Processor      = $Processor
+    machine        = $arm ? 'aa64' : '8664'
     toolFolder     = $toolFolder
-    # The compiler, and the licences of what it puts into every exe
-    compiler       = "$toolFolder\x86_64-w64-mingw32-gcc.exe"
-    licencesNeeded = @('crt', 'winpthreads')
+    compiler       = $compiler
+    licencesNeeded = @('crt', 'winpthreads') + @($arm -and !$zig ? 'compiler-rt' : @())
+    zigLicences    = @($zig ? @('LICENSE', 'COPYING') : @())
 }
 
 # --------------------------------------------------------------- which cases
@@ -121,16 +135,17 @@ $together = -split '
     busy_at_end held_connections tos connect_timeout
     json_stream break_recv openssl_config big_file mss bind_dev time_label unicode timestamps
     break_idle_server break_client break_server break_connecting
-    imports standalone planted_dll properties version relative_paths long_path no_local_paths
+    imports machine standalone planted_dll properties version relative_paths long_path no_local_paths
     auth auth_no_console time_limit file pidfile json logfile case_limit
     daemon daemon_json daemon_during_test daemon_end_session daemon_twice daemon_relative daemon_bad_log
     daemon_break'
+if ($arm) { $together += 'frame_pointers' }
 # These measure time or rate, so nothing runs beside them.
 $alone = -split 'tcp_128 udp_128 bidir_64 bytes_paced rate ends_on_time intervals'
 $byNameOnly = -split 'file_end never_ends'
 
 $known = Select-String -Path $caseFiles -Pattern '^function case_(\w+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
-$unlisted = $known | Where-Object { $_ -notin $together + $alone + $byNameOnly }
+$unlisted = $known | Where-Object { $_ -notin $together + $alone + $byNameOnly + 'frame_pointers' }
 if ($unlisted) { Stop-Usage "no list here has the case $unlisted" }
 if ($Names) {
     $unknown = $Names | Where-Object { $_ -notin $known }

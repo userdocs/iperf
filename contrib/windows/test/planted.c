@@ -13,6 +13,45 @@ planted_stub(void)
 {
 }
 
+/* The addresses on the stack, from here outwards: how many of at most FRAMES. */
+static int
+walk_stack(void **stack)
+{
+#ifdef __aarch64__
+    /* On ARM64, CaptureStackBackTrace left out the caller of every function
+     * that keeps no frame pointer, as clang's do unless told otherwise
+     * (measured in runs 52389045799 and 52409509363 on GitHub; that it
+     * follows the frame pointers is assumed from that). The unwind data,
+     * which Windows itself uses to find the handler of an exception, tells
+     * the caller of every function: in the second run this walk showed the
+     * exe behind outsider.dll where the other did not. */
+    static CONTEXT context;
+    PRUNTIME_FUNCTION function;
+    ULONG_PTR base, frame, pc;
+    PVOID data;
+    int frames = 0;
+
+    RtlCaptureContext(&context);
+    while (frames < FRAMES && context.Pc != 0) {
+        stack[frames++] = (void *) context.Pc;
+        /* After the first, an address is where a call returns to, and control
+         * left that function one instruction before it. */
+        pc = context.Pc;
+        if (context.ContextFlags & CONTEXT_UNWOUND_TO_CALL)
+            pc -= 4;
+        function = RtlLookupFunctionEntry(pc, &base, NULL);
+        /* Code without unwind data, as a hook may write it: its caller
+         * cannot be told, and the stack ends here. */
+        if (function == NULL)
+            break;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, function, &context, &data, &frame, NULL);
+    }
+    return frames;
+#else
+    return CaptureStackBackTrace(0, FRAMES, stack, NULL);
+#endif
+}
+
 /* The module of each frame of the stack, from here outwards, a line each. */
 static void
 list_stack(void)
@@ -24,7 +63,7 @@ list_stack(void)
     char *end = text;
     int frames, i;
 
-    frames = CaptureStackBackTrace(0, FRAMES, stack, NULL);
+    frames = walk_stack(stack);
     for (i = 0; i < frames; i++) {
         if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR) stack[i], &module)) {
