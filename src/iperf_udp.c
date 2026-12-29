@@ -74,6 +74,7 @@ iperf_udp_recv(struct iperf_stream *sp)
     int       buf_sz;
     char      *dgram_buf;
     char      *dgram_buf_end;
+    char      *buf = sp->buffer;
     const int min_pkt_size = sizeof(uint32_t) * 3; /* sec + usec + pcount (32-bit) */
 
 #if defined(HAVE_MSG_TRUNC)
@@ -84,6 +85,24 @@ iperf_udp_recv(struct iperf_stream *sp)
     }
 #endif /* HAVE_MSG_TRUNC */
 
+#if defined(_WIN32)
+    /*
+     * Several streams share one socket (win32_udp.c), so the datagram read
+     * here, into this thread's buffer, may be one of another stream. All that
+     * follows counts for that one. Only this thread does so until it asks for
+     * the next datagram.
+     */
+    if (iperf_win32_udp_active()) {
+	void *owner;
+
+	r = iperf_win32_udp_recv(buf, size, &owner);
+	if (r <= 0)
+	    return r < 0 ? NET_HARDERROR : 0;
+	sp = owner;
+	dgram_sz = sp->settings->blksize;
+	buf_sz = r;
+    } else
+#endif /* _WIN32 */
     /* Configure loop parameters based on GRO availability */
     if (sp->test->settings->gro) {
 	size = sp->test->settings->gro_bf_size;
@@ -129,8 +148,8 @@ iperf_udp_recv(struct iperf_stream *sp)
 	    printf("received %d bytes of %d, total %" PRIu64 "\n", r, size, sp->result->bytes_received);
 
 	/* Unified loop: processes single packet when GRO off, multiple when GRO on */
-	dgram_buf = sp->buffer;
-	dgram_buf_end = sp->buffer + buf_sz;
+	dgram_buf = buf;
+	dgram_buf_end = buf + buf_sz;
 
 	while (buf_sz >= dgram_sz && dgram_buf + dgram_sz <= dgram_buf_end) {
 
@@ -340,8 +359,13 @@ iperf_udp_send(struct iperf_stream *sp)
     }
 
     if (r <= 0) {
+#if defined(_WIN32)
+        /* With --gsro one write holds many datagrams. */
+        sp->packet_count -= cnt;
+#else
         --sp->packet_count;     /* Don't count messages that no data was sent from them.
                                  * Allows "resending" a massage with the same numbering */
+#endif /* _WIN32 */
         if (r < 0) {
             if (r == NET_SOFTERROR && sp->test->debug_level >= DEBUG_LEVEL_INFO)
                 printf("UDP send failed on NET_SOFTERROR. errno=%s\n", strerror(errno));
@@ -398,6 +422,16 @@ iperf_udp_buffercheck(struct iperf_test *test, int s)
             return -1;
         }
     }
+#if defined(_WIN32)
+    else if (test->mode != SENDER) {
+        /* Windows' 64 KB overflows in fast tests. */
+        opt = IPERF_WIN32_UDP_RCVBUF;
+        if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
+            i_errno = IESETBUF;
+            return -1;
+        }
+    }
+#endif /* _WIN32 */
 
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
@@ -482,6 +516,31 @@ iperf_udp_gso(struct iperf_test *test, int s)
 
     return rc;
 }
+#elif defined(_WIN32)
+/* Have what is written to `s` leave as datagrams of the block size. `peer` is a
+ * socket connected to where they go, to learn the path MTU, or `s` itself. */
+static int
+udp_segment(struct iperf_test *test, int s, int peer)
+{
+    if (test->mode == RECEIVER)         /* it sends no data */
+	return 0;
+    if (iperf_win32_udp_segment(s, peer, test->settings->gso_dg_size) == 0) {
+	if (test->debug)
+	    iperf_printf(test, "GSO (%d)\n", test->settings->gso_dg_size);
+	return 0;
+    }
+    warning(errno == EMSGSIZE ?
+	    "--gsro: the datagrams are too large for the path MTU; sending without it" :
+	    "--gsro: Windows refused segmentation offload; sending without it");
+    test->settings->gso = 0;
+    return -1;
+}
+
+int
+iperf_udp_gso(struct iperf_test *test, int s)
+{
+    return udp_segment(test, s, s);
+}
 #else
 int
 iperf_udp_gso(struct iperf_test *test, int s)
@@ -557,6 +616,22 @@ iperf_udp_announce(struct iperf_test *test)
                        test->bind_dev, test->server_port);
 }
 
+#if defined(_WIN32)
+/* One stream of several, which share the listener. */
+static int
+iperf_udp_accept_shared(struct iperf_test *test)
+{
+    int s = iperf_win32_udp_accept(test->prot_listener);
+
+    if (s == -1)
+        i_errno = IESTREAMACCEPT;
+    /* The shared socket has no peer, so the path MTU is that of each client. */
+    else if (s >= 0 && test->settings->gso)
+        udp_segment(test, iperf_win32_udp_socket(), s);
+    return s;                   /* or IPERF_WIN32_UDP_NOTHING */
+}
+#endif /* _WIN32 */
+
 /*
  * iperf_udp_accept
  *
@@ -570,12 +645,26 @@ iperf_udp_accept(struct iperf_test *test)
     socklen_t len;
     int       sz, s;
     int	      rc;
+#if defined(_WIN32)
+    /* Windows gives every datagram for a port to one socket. */
+    int       shared = test->num_streams > 1 || test->mode == BIDIRECTIONAL;
+#endif /* _WIN32 */
 
     /*
      * Get the current outstanding socket.  This socket will be used to handle
      * data transfers and a new "listening" socket will be created.
      */
     s = test->prot_listener;
+
+#if defined(_WIN32)
+    /* The shared listener gets the options of a data socket once, before
+     * anything is read from it, and is not connected. */
+    if (shared) {
+        if (iperf_win32_udp_active())
+            return iperf_udp_accept_shared(test);
+        goto set_options;
+    }
+#endif /* _WIN32 */
 
     /*
      * Grab the UDP packet sent by the client.  From that we can extract the
@@ -588,11 +677,20 @@ iperf_udp_accept(struct iperf_test *test)
         return -1;
     }
 
+#if defined(_WIN32)
+    /* The sender of a stray datagram must not take the client's place. */
+    if (!iperf_win32_udp_connect_message(&buf, sz))
+        return IPERF_WIN32_UDP_NOTHING;
+#endif /* _WIN32 */
+
     if (connect(s, (struct sockaddr *) &sa_peer, len) < 0) {
         i_errno = IESTREAMACCEPT;
         return -1;
     }
 
+#if defined(_WIN32)
+set_options:
+#endif /* _WIN32 */
     /* Check and set socket buffer sizes */
     rc = iperf_udp_buffercheck(test, s);
     if (rc < 0)
@@ -613,6 +711,13 @@ iperf_udp_accept(struct iperf_test *test)
 	    rc = iperf_udp_buffercheck(test, s);
 	    if (rc < 0)
 		return rc;
+#if defined(_WIN32)
+	    /* The new size is for the send buffer. Without -w again, a receiver
+	     * gets its larger receive buffer back, now and for the next stream. */
+	    test->settings->socket_bufsize = 0;
+	    if (iperf_udp_buffercheck(test, s) < 0)
+		return -1;
+#endif /* _WIN32 */
 	}
     }
 
@@ -649,6 +754,11 @@ iperf_udp_accept(struct iperf_test *test)
     if (iperf_common_sockopts(test, s) < 0) {
         return -1;
     }
+
+#if defined(_WIN32)
+    if (shared)                 /* there is no new listener to make */
+        return iperf_udp_accept_shared(test);
+#endif /* _WIN32 */
 
     /*
      * Create a new "listening" socket to replace the one we were using before.
@@ -746,6 +856,13 @@ iperf_udp_connect(struct iperf_test *test)
 	    rc = iperf_udp_buffercheck(test, s);
 	    if (rc < 0)
 		return rc;
+#if defined(_WIN32)
+	    /* The new size is for the send buffer. Without -w again, a receiver
+	     * gets its larger receive buffer back, now and for the next stream. */
+	    test->settings->socket_bufsize = 0;
+	    if (iperf_udp_buffercheck(test, s) < 0)
+		return -1;
+#endif /* _WIN32 */
 	}
     }
 

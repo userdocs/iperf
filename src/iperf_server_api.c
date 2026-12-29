@@ -70,6 +70,12 @@ iperf_server_worker_run(void *s) {
     struct iperf_stream *sp = (struct iperf_stream *) s;
     struct iperf_test *test = sp->test;
 
+#if defined(_WIN32)
+    if (iperf_win32_worker_begin(sp->socket, &sp->done, &test->done) < 0) {
+	    i_errno = IENONBLOCKING;
+	    goto cleanup_and_fail;
+    }
+#else
     /* Blocking signal to make sure that signal will be handled by main thread */
     sigset_t set;
     sigemptyset(&set);
@@ -86,6 +92,7 @@ iperf_server_worker_run(void *s) {
 	    i_errno = IEPTHREADSIGMASK;
 	    goto cleanup_and_fail;
     }
+#endif /* _WIN32 */
 
     /* Allow this thread to be cancelled even if it's in a syscall */
     pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, NULL);
@@ -226,7 +233,13 @@ iperf_accept(struct iperf_test *test)
             if (test->debug)
                 printf("successfully sent ACCESS_DENIED to an unsolicited connection request during active test\n");
         }
+#if defined(_WIN32)
+        /* The client's cookie has not been read, so close() would reset the
+         * connection and the client would not get the message. */
+        iperf_win32_flush_close_later(s);
+#else
         close(s);
+#endif /* _WIN32 */
     }
     return 0;
     error_handling:
@@ -266,6 +279,19 @@ iperf_handle_message_server(struct iperf_test *test)
         case TEST_START:
             break;
         case TEST_END:
+#if defined(_WIN32)
+            /* Add up only once nothing sends: a send counts its datagrams
+             * before their bytes. */
+            iperf_win32_stop_senders(test);
+            /* A stream could not send, and may have said so only as it
+             * stopped: the main loop ends the test with that, not as the
+             * client asks. */
+            if (iperf_win32_send_error(&test->win32_send_errno) != 0)
+                break;
+            /* Closing the sockets below discards what has arrived and is not
+             * read yet: the end of a file, if the client was quick. */
+            iperf_win32_drain_receivers(test);
+#endif /* _WIN32 */
             test->done = 1;
             cpu_util(test->cpu_util);
             test->stats_callback(test);
@@ -275,6 +301,13 @@ iperf_handle_message_server(struct iperf_test *test)
                 close(sp->socket);
             }
             test->reporter_callback(test);
+#if defined(_WIN32)
+            /* Windows soon gives a closed socket's number to another, such as a
+             * caller's, which cleanup_server() must not close. Only now: the
+             * report above names the streams by these numbers. */
+            SLIST_FOREACH(sp, &test->streams, streams)
+                sp->socket = -1;
+#endif /* _WIN32 */
             if (iperf_set_send_state(test, EXCHANGE_RESULTS) != 0)
                 return -1;
             if (iperf_exchange_results(test) < 0)
@@ -288,6 +321,9 @@ iperf_handle_message_server(struct iperf_test *test)
             break;
         case CLIENT_TERMINATE:
             i_errno = IECLIENTTERM;
+#if defined(_WIN32)
+            iperf_win32_stop_senders(test);     /* as at TEST_END */
+#endif /* _WIN32 */
 
 	    // Temporarily be in DISPLAY_RESULTS phase so we can get
 	    // ending summary statistics.
@@ -299,10 +335,21 @@ iperf_handle_message_server(struct iperf_test *test)
 
             // XXX: Remove this line below!
 	    iperf_err(test, "the client has terminated");
+#if defined(_WIN32)
+            /* Before the sockets close, as at TEST_END: a thread that receives
+             * then takes the closing as being stopped, not as an error of its
+             * own. And the duration timer can be due in this same pass of the
+             * main loop: server_timer_proc() would loop for ever at a stream
+             * without a socket, and has nothing left to end. */
+            test->done = 1;
+#endif /* _WIN32 */
             SLIST_FOREACH(sp, &test->streams, streams) {
                 FD_CLR(sp->socket, &test->read_set);
                 FD_CLR(sp->socket, &test->write_set);
                 close(sp->socket);
+#if defined(_WIN32)
+                sp->socket = -1;        /* as at TEST_END */
+#endif /* _WIN32 */
             }
             iperf_set_test_state(test, IPERF_DONE);
             break;
@@ -477,12 +524,15 @@ cleanup_server(struct iperf_test *test)
         if (iperf_set_send_state(test, SERVER_ERROR) == 0) {
             err = htonl(i_errno);
             if (Nwrite(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp) >= 0) {
-                err = htonl(errno);
+                err = htonl(ERRNO_TO_WIRE(errno));
                 Nwrite(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp);
             }
         }
     }
 
+#if defined(_WIN32)
+    test->done = 1;             /* stop all threads at the same time */
+#endif /* _WIN32 */
     /* Cancel outstanding threads */
     int i_errno_save = i_errno;
     SLIST_FOREACH(sp, &test->streams, streams) {
@@ -508,6 +558,9 @@ cleanup_server(struct iperf_test *test)
         }
     }
     i_errno = i_errno_save;
+#if defined(_WIN32)
+    iperf_win32_fine_timer(0);  /* no thread is left that could turn it on */
+#endif /* _WIN32 */
 
     if (test->debug_level >= DEBUG_LEVEL_INFO) {
         iperf_printf(test, "All threads stopped\n");
@@ -534,9 +587,17 @@ cleanup_server(struct iperf_test *test)
         test->listener = -1;
     }
     if (test->prot_listener > -1) {     // May remain open if create socket failed
+#if defined(_WIN32)
+        if (test->prot_listener != iperf_win32_udp_socket())    /* see below */
+#endif /* _WIN32 */
 	close(test->prot_listener);
         test->prot_listener = -1;
     }
+#if defined(_WIN32)
+    /* The socket that UDP streams share, and what stands for them. The
+     * threads, which use it, have all been joined. */
+    iperf_win32_udp_end();
+#endif /* _WIN32 */
 
     /* Cancel any remaining timers. */
     if (test->stats_timer != NULL) {
@@ -584,6 +645,9 @@ iperf_run_server(struct iperf_test *test)
     int64_t timeout_us;
     int64_t rcv_timeout_us;
     int32_t err;
+#if defined(_WIN32)
+    int last_look = 0;          /* the setup limit has passed once */
+#endif /* _WIN32 */
 
     if (test->logfile) {
         if (iperf_open_logfile(test) < 0)
@@ -620,6 +684,10 @@ iperf_run_server(struct iperf_test *test)
         return -2;
     }
 
+#if defined(_WIN32)
+    iperf_win32_daemon_ready();         /* -D: the first process may end now */
+#endif /* _WIN32 */
+
     iperf_time_now(&last_receive_time); // Initialize last time something was received
     last_receive_blocks = 0;
 
@@ -645,7 +713,7 @@ iperf_run_server(struct iperf_test *test)
             return -1;
         }
 
-        err = htonl(errno);
+        err = htonl(ERRNO_TO_WIRE(errno));
         if (Nwrite(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp) < 0) {
             cleanup_server(test);
             i_errno = IECTRLWRITE;
@@ -655,6 +723,29 @@ iperf_run_server(struct iperf_test *test)
         cleanup_server(test);
         return -1;
 	}
+
+#if defined(_WIN32)
+        /* A setup that makes no progress ends here, whether or not select() ever
+         * runs out: stray datagrams or other clients can keep it returning.
+         * Streams can be waiting behind a caller that held up the server past the
+         * limit, so one more pass looks for them. Its select() does not wait, but
+         * the cookie of a caller that stays silent can take 10 s. */
+        if (test->state == CREATE_STREAMS) {
+            iperf_time_now(&now);
+            if (iperf_time_diff(&now, &last_receive_time, &diff_time) == 0 &&
+                iperf_time_in_usecs(&diff_time) > rcv_timeout_us &&
+                last_look++) {
+                test->server_forced_no_msg_restarts_count += 1;
+                i_errno = IENOMSG;
+                if (iperf_get_verbose(test))
+                    iperf_err(test, "Server restart (#%d) during test setup due to idle timeout for receiving data",
+                              test->server_forced_no_msg_restarts_count);
+                errno = 0;              /* the client is sent errno too */
+                cleanup_server(test);
+                return -1;
+            }
+        }
+#endif /* _WIN32 */
 
         memcpy(&read_set, &test->read_set, sizeof(fd_set));
         memcpy(&write_set, &test->write_set, sizeof(fd_set));
@@ -686,7 +777,25 @@ iperf_run_server(struct iperf_test *test)
             }
             timeout = &used_timeout;
         }
+#if defined(_WIN32)
+        /* A setup waits for its client's streams, in a sending server too, and
+         * only for what is left of the limit: a caller does not restart it. */
+        if (test->state == CREATE_STREAMS) {
+            iperf_time_now(&now);
+            timeout_us = rcv_timeout_us;
+            if (iperf_time_diff(&now, &last_receive_time, &diff_time) == 0)
+                timeout_us -= iperf_time_in_usecs(&diff_time);
+            if (timeout_us < 0)
+                timeout_us = 0;
+            used_timeout.tv_sec = timeout_us / SEC_TO_US;
+            used_timeout.tv_usec = timeout_us % SEC_TO_US;
+            timeout = &used_timeout;
+        }
+#endif /* _WIN32 */
 
+#if defined(_WIN32)
+        iperf_win32_select_also_ends(&test->win32_send_errno);
+#endif /* _WIN32 */
         result = select(test->max_fd + 1, &read_set, &write_set, NULL, timeout);
         if (result < 0 && errno != EINTR) {
             cleanup_server(test);
@@ -735,6 +844,9 @@ iperf_run_server(struct iperf_test *test)
                         if (iperf_get_verbose(test))
                             iperf_err(test, "Server restart (#%d) during active test due to idle timeout for receiving data",
                                       test->server_forced_no_msg_restarts_count);
+#if defined(_WIN32)
+                        errno = 0;      /* the client is sent errno too */
+#endif /* _WIN32 */
                         cleanup_server(test);
                         return -1;
                     }
@@ -749,6 +861,20 @@ iperf_run_server(struct iperf_test *test)
         }
 
 	if (result > 0) {
+#if defined(_WIN32)
+            /* A client that comes during a UDP setup is told that the server is
+             * busy, as during a test. Left in the queue, it would keep select()
+             * returning at once. A TCP setup's listener takes its streams, and
+             * tells such a client there. */
+            if (test->state == CREATE_STREAMS && test->protocol->id == Pudp &&
+                FD_ISSET(test->listener, &read_set)) {
+                if (iperf_accept(test) < 0) {
+                    cleanup_server(test);
+                    return -1;
+                }
+                FD_CLR(test->listener, &read_set);
+            }
+#endif /* _WIN32 */
             if (FD_ISSET(test->listener, &read_set)) {
                 if (test->state != CREATE_STREAMS) {
                     if (iperf_accept(test) < 0) {
@@ -756,6 +882,12 @@ iperf_run_server(struct iperf_test *test)
                         return -1;
                     }
                     FD_CLR(test->listener, &read_set);
+#if defined(_WIN32)
+                    /* The rcv timeout counts from the start of the setup, not from
+                     * whenever the server last received something. */
+                    if (test->state == CREATE_STREAMS)
+                        iperf_time_now(&last_receive_time);
+#endif /* _WIN32 */
 
                     // Set streams number
                     if (test->mode == BIDIRECTIONAL) {
@@ -782,6 +914,13 @@ iperf_run_server(struct iperf_test *test)
                 if (FD_ISSET(test->prot_listener, &read_set)) {
 
                     if ((s = test->protocol->accept(test)) < 0) {
+#if defined(_WIN32)
+                        /* The datagram read from the UDP listener opens no stream. */
+                        if (s == IPERF_WIN32_UDP_NOTHING && test->protocol->id == Pudp) {
+                            FD_CLR(test->prot_listener, &read_set);
+                            continue;
+                        }
+#endif /* _WIN32 */
 			cleanup_server(test);
                         return -1;
 		    }
@@ -886,6 +1025,17 @@ iperf_run_server(struct iperf_test *test)
                                 return -1;
                             }
 
+#if defined(_WIN32)
+                            iperf_time_now(&last_receive_time);    /* the setup goes on */
+                            last_look = 0;
+
+                            /* Datagrams of a shared UDP socket are counted for the
+                             * stream of their sender. A sending stream gets none:
+                             * its own thread and the results write to it. */
+                            if (!sp->sender && test->protocol->id == Pudp && iperf_win32_udp_active())
+                                iperf_win32_udp_set_stream(s, sp);
+#endif /* _WIN32 */
+
                             if (s > test->max_fd) test->max_fd = s;
 
                             if (test->on_new_stream)
@@ -901,6 +1051,10 @@ iperf_run_server(struct iperf_test *test)
                 if (rec_streams_accepted == streams_to_rec && send_streams_accepted == streams_to_send) {
                     if (test->protocol->id != Ptcp) {
                         FD_CLR(test->prot_listener, &test->read_set);
+#if defined(_WIN32)
+                        /* The streams may share it; cleanup_server() closes it then. */
+                        if (test->prot_listener != iperf_win32_udp_socket())
+#endif /* _WIN32 */
                         close(test->prot_listener);
                         test->prot_listener = -1;
                     } else {
@@ -993,6 +1147,19 @@ iperf_run_server(struct iperf_test *test)
             }
         }
 
+#if defined(_WIN32)
+	/* After the control messages: a client that left says why itself. A
+	 * TEST_END that came with the error has only been read. */
+	if ((test->state == TEST_RUNNING || test->state == TEST_END) &&
+	    iperf_win32_send_error(&test->win32_send_errno) != 0) {
+	    i_errno = IESTREAMWRITE;
+	    errno = iperf_win32_send_error(&test->win32_send_errno);
+	    cleanup_server(test);       /* which tells the client */
+	    errno = iperf_win32_send_error(&test->win32_send_errno);
+	    return -1;
+	}
+#endif /* _WIN32 */
+
 	if (result == 0 ||
 	    (timeout != NULL && timeout->tv_sec == 0 && timeout->tv_usec == 0)) {
 	    /* Run the timers. */
@@ -1003,8 +1170,14 @@ iperf_run_server(struct iperf_test *test)
 
 
     if (test->json_output) {
-	if (iperf_json_finish(test) < 0)
+	if (iperf_json_finish(test) < 0) {
+#if defined(_WIN32)
+	    /* Stop the threads and release the shared UDP socket and the fine
+	     * timer: this process may go on to serve another test. */
+	    cleanup_server(test);
+#endif /* _WIN32 */
 	    return -1;
+	}
     }
 
     iflush(test);

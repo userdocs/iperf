@@ -40,7 +40,7 @@
  *
  * OSX has no support.
  *
- * I think MS Windows does support TCP_INFO, but iperf3 does not currently support Windows.
+ * Windows has SIO_TCP_INFO instead, see win32/win32_tcpinfo.c.
  */
 
 #include <stdio.h>
@@ -65,6 +65,8 @@ has_tcpinfo(void)
     return 1;
 #elif (defined(__APPLE__) && defined(__MACH__)) && defined(TCP_CONNECTION_INFO)
     return 1;
+#elif defined(_WIN32)
+    return 1;
 #else
     return 0;
 #endif
@@ -87,6 +89,8 @@ has_tcpinfo_retransmits(void)
 #elif (defined(__NetBSD__) || defined(__OpenBSD__)) && defined(TCP_INFO)
     return 1;
 #elif (defined(__APPLE__) && defined(__MACH__))  && defined(TCP_CONNECTION_INFO)
+    return 1;
+#elif defined(_WIN32)
     return 1;
 #else
     return 0;
@@ -124,6 +128,20 @@ save_tcpinfo(struct iperf_stream *sp, struct iperf_interval_results *irp)
 	       irp->tcpConnInfo.tcpi_srtt);
     }
 
+#elif defined(_WIN32)
+    struct iperf_win32_tcpinfo *info = &sp->result->win32_tcpinfo;
+
+    /* A failed reading repeats the last one: a -1 would spoil the RTT figures. */
+    if (iperf_win32_read_tcpinfo(sp->socket, info) < 0 && sp->test->debug) {
+	printf("SIO_TCP_INFO failed: %d\n", WSAGetLastError());
+    }
+    irp->win32_tcpinfo = *info;
+
+    if (sp->test->debug) {
+	printf("snd_cwnd %ld snd_wnd %ld rtt %ld\n",
+	       info->snd_cwnd, info->snd_wnd, info->rtt);
+    }
+
 #endif
 }
 
@@ -139,6 +157,8 @@ get_total_retransmits(struct iperf_interval_results *irp)
     return irp->tcpInfo.tcpi_snd_rexmitpack;
 #elif (defined(__APPLE__) && defined(__MACH__)) && defined(TCP_CONNECTION_INFO)
     return irp->tcpConnInfo.tcpi_txretransmitpackets;
+#elif defined(_WIN32)
+    return irp->win32_tcpinfo.retransmits;
 #else
     return -1;
 #endif
@@ -161,6 +181,8 @@ get_snd_cwnd(struct iperf_interval_results *irp)
     return irp->tcpInfo.tcpi_snd_cwnd;
 #elif (defined(__APPLE__) && defined(__MACH__)) && defined(TCP_CONNECTION_INFO)
     return irp->tcpConnInfo.tcpi_snd_cwnd;
+#elif defined(_WIN32)
+    return irp->win32_tcpinfo.snd_cwnd;
 #else
     return -1;
 #endif
@@ -173,7 +195,9 @@ get_snd_cwnd(struct iperf_interval_results *irp)
 long
 get_snd_wnd(struct iperf_interval_results *irp)
 {
-#if !defined(HAVE_TCP_INFO_SND_WND)
+#if defined(_WIN32)
+    return irp->win32_tcpinfo.snd_wnd;
+#elif !defined(HAVE_TCP_INFO_SND_WND)
     return -1;
 #elif defined(linux) && defined(TCP_MD5SIG)
     return irp->tcpInfo.tcpi_snd_wnd;
@@ -208,6 +232,8 @@ get_rtt(struct iperf_interval_results *irp)
     // macOS's tcp_connection_info explicitly separates the smoothed average (tcpi_srtt) 
     // from the most recently measured RTT (tcpi_rttcur).
     return irp->tcpConnInfo.tcpi_srtt;
+#elif defined(_WIN32)
+    return irp->win32_tcpinfo.rtt;
 #else
     return -1;
 #endif
@@ -242,6 +268,8 @@ get_pmtu(struct iperf_interval_results *irp)
 {
 #if defined(linux) && defined(TCP_MD5SIG)
     return irp->tcpInfo.tcpi_pmtu;
+#elif defined(_WIN32)
+    return irp->win32_tcpinfo.pmtu;
 #else
     return -1;
 #endif

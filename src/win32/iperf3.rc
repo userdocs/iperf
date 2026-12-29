@@ -1,0 +1,33 @@
+#include <winuser.h>
+#include <winver.h>
+
+#include "version.h"
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "iperf3.manifest"
+
+/* The Makefile passes IPERF_VERSION_NUMBERS, the four numbers of the version. */
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION IPERF_VERSION_NUMBERS
+PRODUCTVERSION IPERF_VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"    /* US English, Unicode */
+        BEGIN
+            VALUE "FileDescription", "iperf3"
+            VALUE "FileVersion", IPERF_VERSION
+            VALUE "InternalName", "iperf3"
+            VALUE "LegalCopyright", "Copyright (c) 2014-2026, The Regents of the University of California"
+            VALUE "OriginalFilename", "iperf3.exe"
+            VALUE "ProductName", "iperf3"
+            VALUE "ProductVersion", IPERF_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

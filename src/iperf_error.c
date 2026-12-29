@@ -57,6 +57,12 @@ iperf_err(struct iperf_test *test, const char *format, ...)
 
     va_start(argp, format);
     vsnprintf(str, sizeof(str), format, argp);
+#if defined(_WIN32)
+    /* -D: tell the waiting process too what would not go to standard error. */
+    if (test != NULL && ((test->json_output && test->json_top != NULL) ||
+                         (test->outfile != NULL && test->outfile != stdout)))
+        iperf_win32_daemon_report(str);
+#endif /* _WIN32 */
     if (test != NULL && test->json_output && test->json_top != NULL)
 	cJSON_AddStringToObject(test->json_top, "error", str);
     else {
@@ -123,6 +129,10 @@ iperf_exit(struct iperf_test *test, int exit_code, const char *format, va_list a
     }
 
     vsnprintf(str, sizeof(str), format, argp);
+#if defined(_WIN32)
+    if (test != NULL && (test->json_output || (test->outfile != NULL && test->outfile != stdout)))
+        iperf_win32_daemon_report(str);
+#endif /* _WIN32 */
     if (test != NULL && test->json_output) {
         if (test->json_top != NULL) {
 	    cJSON_AddStringToObject(test->json_top, "error", str);
@@ -238,6 +248,12 @@ iperf_strerror(int int_errno)
             snprintf(errstr, len, "bogus value for --omit (maximum = %d seconds)", MAX_OMIT_TIME);
             break;
         case IEUNIMP:
+#if defined(_WIN32)
+            if (iperf_win32_refused() != NULL) {
+                snprintf(errstr, len, "%s is not available on Windows", iperf_win32_refused());
+                break;
+            }
+#endif /* _WIN32 */
             snprintf(errstr, len, "an option you are trying to set is not implemented yet");
             break;
         case IEFILE:
@@ -499,7 +515,11 @@ iperf_strerror(int int_errno)
             snprintf(errstr, len, "idle timeout parameter is not positive or larger than allowed limit");
             break;
         case IEBINDDEV:
+#if defined(_WIN32)
+            snprintf(errstr, len, "unable to use the network interface; give its name or number, which Get-NetAdapter shows");
+#else
             snprintf(errstr, len, "Unable to bind-to-device (check perror, maybe permissions?)");
+#endif
             break;
         case IEBINDDEVNOSUPPORT:
             snprintf(errstr, len, "`<ip>%%<dev>` is not supported as system does not support bind to device");

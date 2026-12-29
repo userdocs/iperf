@@ -76,6 +76,12 @@ iperf_client_worker_run(void *s) {
     struct iperf_stream *sp = (struct iperf_stream *) s;
     struct iperf_test *test = sp->test;
 
+#if defined(_WIN32)
+    if (iperf_win32_worker_begin(sp->socket, &sp->done, &test->done) < 0) {
+	    i_errno = IENONBLOCKING;
+	    goto cleanup_and_fail;
+    }
+#else
     /* Blocking signal to make sure that signal will be handled by main thread */
     sigset_t set;
     sigemptyset(&set);
@@ -92,6 +98,7 @@ iperf_client_worker_run(void *s) {
 	    i_errno = IEPTHREADSIGMASK;
 	    goto cleanup_and_fail;
     }
+#endif /* _WIN32 */
 
     /* Allow this thread to be cancelled even if it's in a syscall */
     pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, NULL);
@@ -418,7 +425,7 @@ iperf_handle_message_client(struct iperf_test *test)
                 i_errno = IECTRLREAD;
                 return -1;
             }
-            errno = ntohl(err);
+            errno = ERRNO_FROM_WIRE(ntohl(err));
             if (errno > 0) {    
                 iperf_err(test, "SERVER ERROR - %s, errno: %s", iperf_strerror(i_errno), strerror(errno));
             } else {
@@ -457,6 +464,19 @@ iperf_connect(struct iperf_test *test)
 	// Create the control channel using an ephemeral port
 	test->ctrl_sck = netdial(test->settings->domain, Ptcp, test->bind_address, test->bind_dev, 0, test->server_hostname, test->server_port, test->settings->connect_timeout);
     if (test->ctrl_sck < 0) {
+#if defined(_WIN32)
+        /* Windows gives no reason that points at the interface. warning()
+         * goes to stderr, so the JSON keeps one "error". A server that refused,
+         * or whose name was not found (gerror), is not the interface's fault. */
+        if (test->bind_dev && errno != ECONNREFUSED && gerror == 0) {
+            int saved_errno = errno;
+            char str[1024];     /* the longest name of an interface fits */
+
+            snprintf(str, sizeof(str), "network interface \"%s\" may be down or have no address of that family", test->bind_dev);
+            warning(str);
+            errno = saved_errno;
+        }
+#endif /* _WIN32 */
         i_errno = IECONNECT;
         return -1;
     }
@@ -697,6 +717,20 @@ iperf_run_client(struct iperf_test * test)
             timeout = &used_timeout;
         }
 
+#if defined(_WIN32)
+	/* The -n and -k limits are looked at only after select() returns, and
+	 * with -i 0 no timer ends it: look at them every 10 ms. Not while -O
+	 * omits, when they are not looked at and the omit timer is left alone. */
+	if (test->state == TEST_RUNNING && !test->omitting &&
+	    (test->settings->bytes != 0 || test->settings->blocks != 0) &&
+	    (timeout == NULL || timeout->tv_sec > 0 || timeout->tv_usec > 10000)) {
+	    used_timeout.tv_sec = 0;
+	    used_timeout.tv_usec = 10000;
+	    timeout = &used_timeout;
+	}
+	iperf_win32_select_also_ends(&test->win32_send_errno);
+#endif /* _WIN32 */
+
 #if (defined(__vxworks)) || (defined(__VXWORKS__))
     if (timeout != NULL && timeout->tv_sec == 0 && timeout->tv_usec == 0) {
         taskDelay (1);
@@ -749,6 +783,12 @@ iperf_run_client(struct iperf_test * test)
 	}
 
 	if (test->state == TEST_RUNNING) {
+
+#if defined(_WIN32)
+	    /* A stream thread stopped because it could not send. */
+	    if (iperf_win32_send_error(&test->win32_send_errno) != 0)
+		goto send_failed;
+#endif /* _WIN32 */
 
 	    /* Is this our first time really running? */
 	    if (startup) {
@@ -814,6 +854,11 @@ iperf_run_client(struct iperf_test * test)
                     test->reporter_timer = NULL;
                 }
 
+#if defined(_WIN32)
+                /* pthread_cancel does nothing here. Without this, the other
+                 * threads would go on sending while one is joined. */
+                test->done = 1;
+#endif /* _WIN32 */
                 /* Cancel outstanding sender threads */
                 SLIST_FOREACH(sp, &test->streams, streams) {
                     if (sp->sender) {
@@ -844,6 +889,12 @@ iperf_run_client(struct iperf_test * test)
                 if (test->debug_level >= DEBUG_LEVEL_INFO) {
                     iperf_printf(test, "Sender threads stopped\n");
                 }
+
+#if defined(_WIN32)
+		/* One that could not send may have said so only now. */
+		if (iperf_win32_send_error(&test->win32_send_errno) != 0)
+		    goto send_failed;
+#endif /* _WIN32 */
 
 		/* Yes, done!  Send TEST_END. */
 		test->done = 1;
@@ -885,6 +936,9 @@ iperf_run_client(struct iperf_test * test)
     if (test->debug_level >= DEBUG_LEVEL_INFO) {
         iperf_printf(test, "Receiver threads stopped\n");
     }
+#if defined(_WIN32)
+    iperf_win32_fine_timer(0);  /* no thread is left that could turn it on */
+#endif /* _WIN32 */
 
     if (test->json_output) {
 	if (iperf_json_finish(test) < 0)
@@ -898,7 +952,15 @@ iperf_run_client(struct iperf_test * test)
 
     return 0;
 
+#if defined(_WIN32)
+  send_failed:
+    i_errno = IESTREAMWRITE;
+    errno = iperf_win32_send_error(&test->win32_send_errno);
+#endif /* _WIN32 */
   cleanup_and_fail:
+#if defined(_WIN32)
+    test->done = 1;             /* stop all threads at the same time */
+#endif /* _WIN32 */
     /* Cancel all outstanding threads */
     i_errno_save = i_errno;
     SLIST_FOREACH(sp, &test->streams, streams) {
@@ -929,6 +991,9 @@ iperf_run_client(struct iperf_test * test)
     if (test->debug_level >= DEBUG_LEVEL_INFO) {
         iperf_printf(test, "All threads stopped\n");
     }
+#if defined(_WIN32)
+    iperf_win32_fine_timer(0);  /* as when a test ends well */
+#endif /* _WIN32 */
     i_errno = i_errno_save;
 
     iperf_client_end(test);

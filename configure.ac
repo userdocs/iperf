@@ -28,28 +28,55 @@ AC_PREREQ([2.71])
 AC_INIT([iperf],[3.22+],[https://github.com/esnet/iperf],[iperf],[https://software.es.net/iperf/])
 m4_include([config/ax_check_openssl.m4])
 m4_include([config/ax_pthread.m4])
-m4_include([config/iperf_config_static_bin.m4])
 AC_LANG(C)
 
 # Specify where the auxiliary files created by configure should go. The config
 # directory is picked so that they don't clutter up more useful directories.
 AC_CONFIG_AUX_DIR(config)
+AC_CANONICAL_HOST
 
 
 # Initialize the automake system
 AM_INIT_AUTOMAKE([foreign])
 m4_ifdef([AM_SILENT_RULES], [AM_SILENT_RULES([yes])])
+# Before LT_INIT, which must see enable_shared.
+m4_include([config/iperf_config_static_bin.m4])
 LT_INIT
 
 AM_MAINTAINER_MODE
 AC_CONFIG_HEADERS(src/iperf_config.h)
 
-AC_CANONICAL_HOST
-
 # Checks for tools: c compiler, ranlib (used for creating static libraries),
 # symlinks and libtool
 AC_PROG_CC
 AC_PROG_LN_S
+
+# Native Windows (MinGW-w64). src/win32/include has stand-ins for the POSIX
+# headers, so the checks below see the Winsock options. The libraries come first
+# in LIBS because the OpenSSL check puts its own ahead of them.
+case $host_os in
+  mingw*)
+    host_is_windows=yes
+    win32_srcdir=`cd "$srcdir/src/win32" && pwd`
+    CPPFLAGS="$CPPFLAGS -I$win32_srcdir/include -I$win32_srcdir"
+    CPPFLAGS="$CPPFLAGS -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006"
+    CPPFLAGS="$CPPFLAGS -DWIN32_LEAN_AND_MEAN -DFD_SETSIZE=1024 -D_FILE_OFFSET_BITS=64"
+    LIBS="-lws2_32 -liphlpapi -lcrypt32 -lbcrypt -lgdi32 -luser32 -ladvapi32 -lwinmm $LIBS"
+    AC_CHECK_TOOL([WINDRES], [windres])
+    # The numbers of the version resource: 3.22+ gives 3,22,0,0.
+    WIN32_VERSION_NUMBERS=`echo "$PACKAGE_VERSION" | sed 's/[[^0-9.]].*//;s/$/.0.0.0/' | cut -d. -f1-4 | tr . ,`
+    AC_SUBST([WIN32_VERSION_NUMBERS])
+    # Windows has this name, but IP_DONTFRAGMENT is the option that works here.
+    iperf3_cv_header_ip_mtu_discover=no
+    # Use nanosleep, which the Windows layer replaces with one that can be stopped.
+    ac_cv_func_clock_nanosleep=no
+    # The Windows layer has its own, which reads UTF-8 from a console.
+    ac_cv_func_getline=yes
+    # win32_compat.h defines MSG_TRUNC as 0 so that net.c compiles.
+    iperf3_cv_header_msg_trunc=no
+    ;;
+esac
+AM_CONDITIONAL([WINDOWS], [test "x$host_is_windows" = xyes])
 
 # Add -Wall if we are using GCC.
 if test "x$GCC" = "xyes"; then
@@ -301,8 +328,8 @@ if test "x$iperf3_cv_header_ip_bound_if" = "xyes"; then
     AC_DEFINE([HAVE_IP_BOUND_IF], [1], [Have IP_BOUND_IF sockopt.])
 fi
 
-if test "x$iperf3_cv_header_so_bindtodevice" = "xyes" -o "x$iperf3_cv_header_ip_bound_if" = "xyes"; then
-    AC_DEFINE([CAN_BIND_TO_DEVICE], [1], [Can bind to device via SO_BINDTODEVICE or IP_BOUND_IF.])
+if test "x$iperf3_cv_header_so_bindtodevice" = "xyes" -o "x$iperf3_cv_header_ip_bound_if" = "xyes" -o "x$host_is_windows" = "xyes"; then
+    AC_DEFINE([CAN_BIND_TO_DEVICE], [1], [Can bind to device via SO_BINDTODEVICE, IP_BOUND_IF or Windows IP_UNICAST_IF.])
 fi
 
 
