@@ -17,7 +17,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  # The build and its tests, from windows-build.yml.
+  # The build and its tests for each processor, both from windows-build.yml. Two
+  # jobs and not a matrix, so that the jobs that use the x86_64 exe do not wait
+  # for the ARM64 one.
   build-test-windows:
     name: windows-x86_64
     uses: $/.github/workflows/windows-build.yml
@@ -27,11 +29,22 @@ jobs:
       msystem: UCRT64
       prefix: mingw-w64-ucrt-x86_64
       compiler: gcc
+  build-test-windows-arm64:
+    name: windows-aarch64
+    uses: $/.github/workflows/windows-build.yml
+    with:
+      arch: aarch64
+      runner: windows-11-arm
+      msystem: CLANGARM64
+      prefix: mingw-w64-clang-aarch64
+      compiler: clang
 
-  # The checks that need nothing from the build job, so that no job waits for
-  # them: that of autotools builds for itself, that of build.ps1 builds nothing.
+  # The checks that need nothing from the build jobs, so that no job waits for
+  # them: those of autotools and of folders with spaces build for themselves, that
+  # of build.ps1 builds nothing. The spaces gate is written for UCRT64.
   gates-windows:
     runs-on: ${{ matrix.runner }}
+    # Took 533 s on x86_64 and 657 s on ARM64 in run 53276435611.
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -42,6 +55,11 @@ jobs:
             msystem: UCRT64
             prefix: mingw-w64-ucrt-x86_64
             compiler: gcc
+          - arch: aarch64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            prefix: mingw-w64-clang-aarch64
+            compiler: clang
     name: windows-gates-${{ matrix.arch }}
     defaults:
       run:
@@ -80,6 +98,12 @@ jobs:
       if: ${{ !cancelled() }}
       timeout-minutes: 30
       run: MAKEFLAGS="-j$(nproc)" contrib/windows/gate-autotools.sh
+    # How build.sh treats a source folder with spaces, missing licences and
+    # upgraded packages.
+    - name: spaces gate
+      if: ${{ !cancelled() && matrix.arch == 'x86_64' }}
+      timeout-minutes: 20
+      run: MAKEFLAGS="-j$(nproc)" contrib/windows/gate-spaces.sh
 
   # The exe that build-test-windows built, against a Linux iperf3 of the same commit
   # in WSL. WSL 1 shares the network of Windows, so both directions use
@@ -271,6 +295,186 @@ jobs:
       run: >
         ./contrib/windows/compare-ntttcp.ps1 -Iperf3 dist/windows-x86_64/iperf3.exe -Ntttcp ./ntttcp.exe
         -Iperf3Also '-w 1M', '-l 64K', '-l 1M'
+
+  # The builds with and without OpenSSL once more, for both processors, with Zig
+  # as the compiler and linker: zig cc, with the MinGW-w64 runtime and the thread
+  # library that Zig brings. Zig has no OpenSSL, so the legs with it link MSYS2's
+  # static libraries. MSYS2 also gives the shell, the autotools, LLVM's tools that
+  # look at the exe and the two packages whose licence texts go with the exe, but no
+  # compiler: a step fails if it has one. IPERF3_ZIG is what makes build.sh, the
+  # gate and test.ps1 use Zig. No job waits for this one.
+  build-test-windows-zig:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        ssl: [openssl, no-openssl]
+        include:
+          # What goes with each processor, in both of its legs.
+          # The SHA-256 of each zip is from https://ziglang.org/download/index.json,
+          # read on 2026-12-31, when 0.17.1 was the newest release there. A newer
+          # release needs ZIG_VERSION and both of them changed.
+          - arch: x86_64
+            runner: windows-latest
+            msystem: UCRT64
+            prefix: mingw-w64-ucrt-x86_64
+            sha256: b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e
+          - arch: aarch64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            prefix: mingw-w64-clang-aarch64
+            sha256: 4789895bdb1e312a2ea73b2a7c0a0cc8d2ab62ba6976e834a7c54cf443377c15
+    name: windows-zig-${{ matrix.arch }}-${{ matrix.ssl }}
+    env:
+      ZIG_VERSION: 0.17.1
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+    - name: keep LF line endings
+      shell: pwsh
+      run: git config --global core.autocrlf input
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - uses: msys2/setup-msys2@v2.35.0
+      id: msys2
+      with:
+        msystem: ${{ matrix.msystem }}
+        update: true
+        install: >-
+          git
+          make
+          autoconf
+          automake
+          libtool
+          ${{ matrix.prefix }}-llvm-tools
+          ${{ matrix.prefix }}-crt
+          ${{ matrix.prefix }}-winpthreads
+          ${{ matrix.ssl == 'openssl' && format('{0}-openssl', matrix.prefix) || '' }}
+    - name: let MSYS2's git use the checkout
+      run: git config --global --add safe.directory '*'
+    # ziglang.org takes up to 100 s to send the zip, so it is kept in GitHub's cache.
+    # Both legs of a processor share it. MSYS2's packages need nothing here:
+    # setup-msys2 keeps them in the cache by itself.
+    - name: look for Zig in the cache
+      uses: actions/cache@v6.1.0
+      with:
+        path: ${{ runner.temp }}/zig-${{ matrix.arch }}-windows-${{ env.ZIG_VERSION }}.zip
+        key: zig-${{ matrix.arch }}-windows-${{ env.ZIG_VERSION }}-${{ matrix.sha256 }}
+    # Zig's own zip for this processor, unpacked outside the checkout: build.sh
+    # copies every file of the source that Git does not ignore. The hash is checked
+    # for a zip from the cache too, since GitHub does not verify what is in it.
+    - name: get Zig
+      id: zig
+      timeout-minutes: 10
+      shell: pwsh
+      env:
+        ZIG_ARCH: ${{ matrix.arch }}
+        ZIG_SHA256: ${{ matrix.sha256 }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        $name = "zig-$env:ZIG_ARCH-windows-$env:ZIG_VERSION"
+        $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+        if (Test-Path $zip) { "$name.zip is from the cache" }
+        else { Invoke-WebRequest -Uri "https://ziglang.org/download/$env:ZIG_VERSION/$name.zip" -OutFile $zip }
+        $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+        "$name.zip: SHA-256 $hash"
+        if ($hash -ne $env:ZIG_SHA256) { throw "$name.zip is not the file that was expected ($env:ZIG_SHA256)" }
+        & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
+        if ($LASTEXITCODE -ne 0) { throw "tar could not unpack $name.zip" }
+        $exe = (Join-Path $env:RUNNER_TEMP "$name\zig.exe").Replace('\', '/')
+        if (-not (Test-Path $exe)) { throw "the zip has no $name\zig.exe" }
+        "exe=$exe" >> $env:GITHUB_OUTPUT
+    - name: check that MSYS2 has no C compiler here
+      run: |
+        found=$(command -v gcc clang cc || true)
+        if [ -n "$found" ]; then
+          echo "::error::MSYS2 has a C compiler here, so this would not show what Zig builds: $found"
+          exit 1
+        fi
+    - name: build and run the unit tests
+      if: matrix.ssl == 'openssl'
+      timeout-minutes: 20
+      env:
+        IPERF3_ZIG: ${{ steps.zig.outputs.exe }}
+      run: contrib/windows/build.sh --check
+    # The gate builds without OpenSSL, runs the unit tests and checks the exe.
+    - name: no-openssl gate
+      if: matrix.ssl == 'no-openssl'
+      timeout-minutes: 20
+      env:
+        IPERF3_ZIG: ${{ steps.zig.outputs.exe }}
+      run: MAKEFLAGS="-j$(nproc)" contrib/windows/gate-no-openssl.sh
+    # What configure took for its tools, and what the exe and its symbols are
+    # like, or why there is no exe. If there is one, the loopback tests get it
+    # from here.
+    - name: show what was built
+      id: built
+      if: ${{ !cancelled() }}
+      env:
+        IPERF3_ZIG: ${{ steps.zig.outputs.exe }}
+        SSL: ${{ matrix.ssl }}
+      run: |
+        set +e
+        . contrib/windows/toolchain.sh
+        windows_toolchain
+        build=build-windows-zig
+        exe=dist/windows-$tc_arch-zig/iperf3.exe
+        if [ "$SSL" = no-openssl ]; then
+          build=build-windows-zig/no-openssl
+          exe=dist/no-openssl-zig/iperf3.exe
+        fi
+        grep -E "^(host|CC|CFLAGS|LD|AR|NM|RANLIB|WINDRES)=" "$build/config.log"
+        if [ ! -f "$exe" ]; then
+          echo "no $exe; the end of config.log:"
+          tail -n 150 "$build/config.log"
+          exit 0
+        fi
+        echo "exe=$exe" >>"$GITHUB_OUTPUT"
+        echo "breaker=$build/src/t_win32_break.exe" >>"$GITHUB_OUTPUT"
+        ls -l "${exe%/*}" "$build/src/iperf3.exe" "$build"/src/*.pdb
+        find "${exe%/*}/licenses" -type f
+        "$exe" --version
+        "$tc_objdump" -p "$exe" | grep 'DLL Name'
+        llvm-readobj --coff-load-config "$exe" | grep -i DependentLoadFlags
+        "$tc_objdump" -h "$exe"
+        "$tc_objdump" -h "$exe.debug"
+        echo "--- main by $tc_nm in iperf3.exe.debug"
+        "$tc_nm" "$exe.debug" | grep -w main || echo none
+        echo "--- main in its DWARF"
+        llvm-dwarfdump --name=main "$exe.debug" | head -n 30
+        echo "--- where a file names the build folder"
+        grep -aoiE '.{0,60}build-windows-zig.{0,60}' "$exe" "$exe.debug" | head -n 20
+        exit 0
+    - name: loopback tests
+      if: ${{ !cancelled() && steps.built.outputs.exe }}
+      timeout-minutes: 15
+      shell: pwsh
+      env:
+        IPERF3_ZIG: ${{ steps.zig.outputs.exe }}
+        EXE: ${{ steps.built.outputs.exe }}
+        BREAKER: ${{ steps.built.outputs.breaker }}
+        MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+      run: ./contrib/windows/test.ps1 -Msys2Root $env:MSYS2_LOCATION -NoSkips -Breaker $env:BREAKER $env:EXE
+    - uses: actions/upload-artifact@v7.0.2
+      with:
+        name: iperf3-windows-${{ matrix.arch }}-zig-${{ matrix.ssl }}
+        path: ${{ matrix.ssl == 'openssl' && format('dist/windows-{0}-zig/', matrix.arch) || 'dist/no-openssl-zig/' }}
+        if-no-files-found: error
+        # A job that is run again uploads the same name again.
+        overwrite: true
+    # make check only names test-suite.log, and does not write it if a test
+    # hangs, so print the log of each test too. Also after a pass: the logs say
+    # which tests were skipped and how long the Windows tests took.
+    - name: show the unit test logs
+      if: ${{ !cancelled() }}
+      run: >-
+        find . \( -name test-suite.log -o -name 't_*.log' \)
+        -exec tail -v -n +1 {} +
 
   # The Windows port also edits shared files, and build.yml only runs for master.
   build-test-linux:

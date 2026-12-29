@@ -1,5 +1,5 @@
 # The Windows build and its tests for one processor, with and without OpenSSL.
-# windows.yml runs it for x86_64.
+# windows.yml runs it for x86_64 and for ARM64.
 name: Windows Build for One Processor
 permissions:
   contents: read
@@ -61,6 +61,7 @@ jobs:
           ${{ matrix.ssl == 'openssl' && format('{0}-openssl', inputs.prefix) || '' }}
     - name: let MSYS2's git use the checkout
       run: git config --global --add safe.directory '*'
+    # The slowest of the steps below took 251 s, on ARM64, in run 52413499679.
     - name: build and run the unit tests
       if: matrix.ssl == 'openssl'
       timeout-minutes: 10
