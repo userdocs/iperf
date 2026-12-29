@@ -2093,6 +2093,9 @@ case_relative_paths() {
         timeout 120 bash "$script" sub/copy.exe version break_recv) >"$dir/out" 2>&1 ||
         die "$(cat "$dir/out")"
     grep -q "^PASS  version" "$dir/out" && grep -q "^PASS  break_recv" "$dir/out" || die "$(cat "$dir/out")"
+    # The stop of the break_recv in there, which runs beside busier cases than
+    # the one out here, and is the one that has been late.
+    sed -n 's/^ *limit /in there, limit /p' "$dir/out" >>"$dir/times"
 }
 
 # A file name longer than the 260 characters that Windows allowed for long.
