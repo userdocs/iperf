@@ -14,9 +14,18 @@
  */
 #include <windows.h>
 
-/* Nothing in the program refers to it, so say that the linker does, or -flto drops it. */
+/*
+ * Nothing in the program refers to it, so say that the linker does, or -flto drops it.
+ * clang has no externally_visible: there, used is enough.
+ */
+#ifdef __clang__
+#define LOAD_CONFIG_ATTRIBUTES __attribute__((used))
+#else
+#define LOAD_CONFIG_ATTRIBUTES __attribute__((used, externally_visible))
+#endif
+
 const IMAGE_LOAD_CONFIG_DIRECTORY _load_config_used
-    __attribute__((used, externally_visible)) = {
+    LOAD_CONFIG_ATTRIBUTES = {
     .Size = sizeof(IMAGE_LOAD_CONFIG_DIRECTORY),
     .DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
