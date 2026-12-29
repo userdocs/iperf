@@ -68,6 +68,8 @@ None.
 
 (Note: If configure fails, try running `./bootstrap.sh` first)
 
+On Windows, this fork builds a native `iperf3.exe`: see [contrib/windows/README.md](contrib/windows/README.md).
+
 Invoking iperf3
 ---------------
 
