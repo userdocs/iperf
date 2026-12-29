@@ -1,0 +1,107 @@
+# The Windows build and its tests for one processor, with and without OpenSSL.
+# windows.yml runs it for x86_64.
+name: Windows Build for One Processor
+permissions:
+  contents: read
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: The processor, as build.sh names it in dist/windows-ARCH
+        required: true
+        type: string
+      runner:
+        description: The label of the runner
+        required: true
+        type: string
+      msystem:
+        description: The MSYS2 shell
+        required: true
+        type: string
+      prefix:
+        description: What the names of that shell's packages start with
+        required: true
+        type: string
+      compiler:
+        description: The compiler's package, without the prefix
+        required: true
+        type: string
+jobs:
+  build-test:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ssl: [openssl, no-openssl]
+    name: ${{ matrix.ssl }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+    - name: keep LF line endings
+      shell: pwsh
+      run: git config --global core.autocrlf input
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - uses: msys2/setup-msys2@v2.35.0
+      id: msys2
+      with:
+        msystem: ${{ inputs.msystem }}
+        update: true
+        install: >-
+          git
+          make
+          autoconf
+          automake
+          libtool
+          ${{ inputs.prefix }}-${{ inputs.compiler }}
+          ${{ inputs.prefix }}-pkgconf
+          ${{ matrix.ssl == 'openssl' && format('{0}-openssl', inputs.prefix) || '' }}
+    - name: let MSYS2's git use the checkout
+      run: git config --global --add safe.directory '*'
+    - name: build and run the unit tests
+      if: matrix.ssl == 'openssl'
+      timeout-minutes: 10
+      run: contrib/windows/build.sh --check
+    # On Windows itself, with nothing of MSYS2 but the tools that look into the exe.
+    # -NoSkips: a skipped case fails, unless it needs OpenSSL and the exe has none.
+    - name: loopback tests
+      if: matrix.ssl == 'openssl'
+      timeout-minutes: 10
+      shell: pwsh
+      env:
+        MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+      run: ./contrib/windows/test.ps1 -Msys2Root $env:MSYS2_LOCATION -NoSkips
+    # The gate builds without OpenSSL, runs the unit tests and checks the exe, so
+    # this leg needs no other build. Then all loopback tests run on that exe.
+    - name: no-openssl gate
+      if: matrix.ssl == 'no-openssl'
+      timeout-minutes: 10
+      run: MAKEFLAGS="-j$(nproc)" contrib/windows/gate-no-openssl.sh
+    - name: loopback tests without OpenSSL
+      if: matrix.ssl == 'no-openssl'
+      timeout-minutes: 10
+      shell: pwsh
+      env:
+        MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+      run: >-
+        ./contrib/windows/test.ps1 -Msys2Root $env:MSYS2_LOCATION -NoSkips
+        -Breaker build-windows/no-openssl/src/t_win32_break.exe dist/no-openssl/iperf3.exe
+    - uses: actions/upload-artifact@v7.0.2
+      if: matrix.ssl == 'openssl'
+      with:
+        name: iperf3-windows-${{ inputs.arch }}
+        path: dist/windows-${{ inputs.arch }}/
+        if-no-files-found: error
+        # A job that is run again uploads the same name again.
+        overwrite: true
+    # make check only names test-suite.log, and does not write it if a test
+    # hangs, so print the log of each test too. Also after a pass: the logs say
+    # which tests were skipped and how long the Windows tests took.
+    - name: show the unit test logs
+      if: ${{ !cancelled() }}
+      run: >-
+        find . \( -name test-suite.log -o -name 't_*.log' \)
+        -exec tail -v -n +1 {} +

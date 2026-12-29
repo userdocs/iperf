@@ -1,0 +1,318 @@
+# The commits of the actions used here and in windows-build.yml are in actions.lock.
+# After a change to a "uses", run "gh actions-lock" on the two files.
+name: Native Windows Build
+permissions:
+  contents: read
+on:
+  push:
+    branches:
+        - master
+        - windows-native
+  pull_request:
+    branches:
+        - master
+        - windows-native
+# A newer run for the same branch or pull request cancels the one before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The build and its tests, from windows-build.yml.
+  build-test-windows:
+    name: windows-x86_64
+    uses: $/.github/workflows/windows-build.yml
+    with:
+      arch: x86_64
+      runner: windows-latest
+      msystem: UCRT64
+      prefix: mingw-w64-ucrt-x86_64
+      compiler: gcc
+
+  # The checks that need nothing from the build job, so that no job waits for
+  # them: that of autotools builds for itself, that of build.ps1 builds nothing.
+  gates-windows:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            msystem: UCRT64
+            prefix: mingw-w64-ucrt-x86_64
+            compiler: gcc
+    name: windows-gates-${{ matrix.arch }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+    - name: keep LF line endings
+      shell: pwsh
+      run: git config --global core.autocrlf input
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - uses: msys2/setup-msys2@v2.35.0
+      id: msys2
+      with:
+        msystem: ${{ matrix.msystem }}
+        update: true
+        install: >-
+          git
+          make
+          autoconf
+          automake
+          libtool
+          ${{ matrix.prefix }}-${{ matrix.compiler }}
+          ${{ matrix.prefix }}-pkgconf
+          ${{ matrix.prefix }}-openssl
+    - name: let MSYS2's git use the checkout
+      run: git config --global --add safe.directory '*'
+    # build.ps1 looks in C:\msys64, but setup-msys2 installs somewhere else.
+    - name: build.ps1 gate
+      timeout-minutes: 10
+      shell: pwsh
+      env:
+        MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+      run: ./contrib/windows/gate-ps1.ps1 -Msys2Root $env:MSYS2_LOCATION
+    - name: autotools gate
+      if: ${{ !cancelled() }}
+      timeout-minutes: 30
+      run: MAKEFLAGS="-j$(nproc)" contrib/windows/gate-autotools.sh
+
+  # The exe that build-test-windows built, against a Linux iperf3 of the same commit
+  # in WSL. WSL 1 shares the network of Windows, so both directions use
+  # 127.0.0.1, which is the default of interop.sh. But a Linux server there
+  # cannot take several UDP streams, which interop.sh leaves out; a step shows
+  # that a Linux client fails there too. WSL 2 is a real Linux kernel with an
+  # address of its own, so it tests those against a Linux server. A Windows
+  # server is not tested there: Windows Firewall may stand between it and Linux.
+  interop:
+    needs: build-test-windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - wsl: 1
+          - wsl: 2
+    name: interop-wsl${{ matrix.wsl }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: keep LF line endings
+      run: git config --global core.autocrlf input
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@v8.0.2
+      with:
+        name: iperf3-windows-x86_64
+        path: dist/windows-x86_64/
+    - uses: Vampire/setup-wsl@v7.2.0
+      id: wsl
+      with:
+        distribution: Debian-13
+        wsl-version: ${{ matrix.wsl }}
+        # libssl-dev for the logins; procps has the kill that interop.sh runs,
+        # and iproute2 and kmod the tc and modprobe for its runs with delay.
+        additional-packages: build-essential libssl-dev procps iproute2 kmod
+    # An archive of the commit: its files all have one time, so make does not
+    # try to run autotools again.
+    - name: pack the source for Linux
+      run: git archive -o linux-source.tar HEAD
+    - name: build the Linux iperf3
+      shell: wsl-bash {0}
+      run: |
+        mkdir /root/iperf
+        tar -xf linux-source.tar -C /root/iperf
+        cd /root/iperf
+        ./configure --disable-shared
+        make -j"$(nproc)"
+        src/iperf3 --version
+    - name: test in both directions
+      if: ${{ matrix.wsl == 1 }}
+      run: >-
+        contrib/windows/interop.sh --require-auth
+        --linux "wsl.exe -d Debian-13 --exec /root/iperf/src/iperf3"
+    # The reason for the runs that interop.sh skips in WSL 1, without iperf3.exe:
+    # a Linux client gets one UDP stream through to a Linux server there, but
+    # not two: the second stream gets no answer.
+    - name: show that a Linux server in WSL 1 takes only one UDP stream
+      if: ${{ matrix.wsl == 1 }}
+      shell: wsl-bash {0}
+      run: |
+        iperf3=/root/iperf/src/iperf3
+        $iperf3 -s -1 -B 127.0.0.1 -p 5299 >/dev/null 2>&1 &
+        sleep 2
+        timeout 15 $iperf3 -c 127.0.0.1 -p 5299 -u -t 1
+        kill $! 2>/dev/null || true
+        wait || true
+        $iperf3 -s -1 -B 127.0.0.1 -p 5298 --forceflush >/tmp/server.log 2>&1 &
+        sleep 2
+        code=0
+        timeout 15 $iperf3 -c 127.0.0.1 -p 5298 -u -P 2 -t 1 || code=$?
+        kill $! 2>/dev/null || true
+        sleep 1
+        kill -9 $! 2>/dev/null || true
+        wait || true
+        echo "the client with two UDP streams ended with code $code; the server says:"
+        cat /tmp/server.log
+        if [ $code = 0 ]; then
+          echo "two UDP streams work from a Linux client in this WSL 1: the cause named"
+          echo "in interop.sh is wrong or WSL 1 has changed; run the skipped runs again"
+          echo "before taking the skip out"
+          exit 1
+        fi
+        # A client that never reached the server would show nothing.
+        grep -q 'Accepted connection' /tmp/server.log
+    # The runs with several UDP streams, and those with delay, are what this job
+    # is for, so a SKIP fails it.
+    - name: test against a Linux server
+      if: ${{ matrix.wsl == 2 }}
+      run: |
+        address=$(wsl.exe -d Debian-13 --exec hostname -I | tr -d '\r' |
+          awk '$1 ~ /^[0-9]+(\.[0-9]+){3}$/ { print $1; exit }') ||
+          { echo "cannot read the address of Linux"; exit 1; }
+        echo "Linux has the address '$address'"
+        [ -n "$address" ]
+        contrib/windows/interop.sh --require-auth --linux-address "$address" \
+          --linux "wsl.exe -d Debian-13 --exec /root/iperf/src/iperf3" linux-server |
+          tee interop.log
+        if grep '^SKIP' interop.log; then exit 1; fi
+    # Why the build or its OpenSSL check failed.
+    - name: show the end of the Linux config.log
+      if: failure() && steps.wsl.outcome == 'success'
+      shell: wsl-bash {0}
+      run: |
+        if [ -f /root/iperf/config.log ]; then
+          # The OpenSSL test is too far from the end to be in the tail.
+          sed -n '/linking against OpenSSL works/,+40p' /root/iperf/config.log
+          tail -n 500 /root/iperf/config.log
+        else
+          echo "no /root/iperf/config.log"
+        fi
+
+  # Limit-test the built Windows binary against a nearby public iperf3 server
+  # and publish the download/upload results to the job summary. Public servers
+  # can be busy or unreachable, so this job is non-blocking.
+  public-server-test:
+    needs: build-test-windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    name: windows-public-server
+    steps:
+    - name: keep LF line endings
+      shell: pwsh
+      run: git config --global core.autocrlf input
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@v8.0.2
+      with:
+        name: iperf3-windows-x86_64
+        path: dist/windows-x86_64/
+    - name: run public iperf3 server test
+      shell: pwsh
+      run: ./contrib/windows/public-test.ps1 -Iperf3 dist/windows-x86_64/iperf3.exe
+
+  # The rate of the built exe beside that of ntttcp, Microsoft's own test
+  # program, on the loopback address of one runner, in the job summary. Runners
+  # differ in speed and share their computer, so the figures are for reading,
+  # not for a limit, and the job is non-blocking. Which of the two is faster has
+  # differed from one runner to the next, so four runners measure at once, and
+  # each names its processor. The further rows of iperf3 show what its socket
+  # buffers and its block size change.
+  ntttcp-compare:
+    needs: build-test-windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4]
+    name: windows-ntttcp-${{ matrix.sample }}
+    steps:
+    - name: keep LF line endings
+      shell: pwsh
+      run: git config --global core.autocrlf input
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@v8.0.2
+      with:
+        name: iperf3-windows-x86_64
+        path: dist/windows-x86_64/
+    - name: unit tests of the comparison
+      shell: pwsh
+      run: ./contrib/windows/test-compare-ntttcp.ps1
+    # The newest release of microsoft/ntttcp, by
+    # "gh api repos/microsoft/ntttcp/releases/latest" on 2026-12-28, and the
+    # SHA-256 of its exe as the first run of this job downloaded it. A newer
+    # release needs both changed.
+    - name: get ntttcp
+      shell: pwsh
+      env:
+        NTTTCP_VERSION: v5.40
+        NTTTCP_SHA256: F66561D09AF91305412FD60CA4B28D57C7B650035D3C1EDCC00A57B079E2247E
+      run: |
+        $url = "https://github.com/microsoft/ntttcp/releases/download/$env:NTTTCP_VERSION/ntttcp.exe"
+        Invoke-WebRequest -Uri $url -OutFile ntttcp.exe
+        $hash = (Get-FileHash ntttcp.exe -Algorithm SHA256).Hash
+        "ntttcp ${env:NTTTCP_VERSION}: SHA-256 $hash"
+        if ($hash -ne $env:NTTTCP_SHA256) { throw "ntttcp.exe is not the file that was expected ($env:NTTTCP_SHA256)" }
+    - name: compare with ntttcp
+      shell: pwsh
+      run: >
+        ./contrib/windows/compare-ntttcp.ps1 -Iperf3 dist/windows-x86_64/iperf3.exe -Ntttcp ./ntttcp.exe
+        -Iperf3Also '-w 1M', '-l 64K', '-l 1M'
+
+  # The Windows port also edits shared files, and build.yml only runs for master.
+  build-test-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        configure: [committed, regenerated]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    name: linux-${{ matrix.configure }}
+    steps:
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - name: install autotools
+      if: matrix.configure == 'regenerated'
+      run: sudo apt-get update && sudo apt-get install -y autoconf automake libtool
+    - name: regenerate configure
+      if: matrix.configure == 'regenerated'
+      run: ./bootstrap.sh
+    - run: ./configure
+    - run: make
+    - run: make check || (cat src/test-suite.log && exit 1)
+    - name: loopback test
+      run: |
+        ./src/iperf3 -s -1 -D
+        sleep 1
+        ./src/iperf3 -c 127.0.0.1 -t 2 -P 4 --bidir
+
+  # Looks for security faults in the workflows of this port. build.yml is
+  # upstream's. The action brings the zizmor that it runs, with its SHA-256.
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - uses: zizmorcore/zizmor-action@v0.10.0
+      with:
+        inputs: .github/workflows/windows.yml .github/workflows/windows-build.yml
+        strict-collection: true
+        # Findings go to the log and fail the job. The other way needs the right to
+        # write to the repository's security page.
+        advanced-security: false
